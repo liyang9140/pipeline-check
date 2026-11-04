@@ -1,0 +1,1399 @@
+# -*- coding: utf-8 -*-
+"""地下管线成果质检与三维核查工具 —— 一体化界面（v3.0）。
+
+一个窗口完成：选目录 → 检查 → 看问题 → 三维核查 → 导出 Word。
+三维视图为自绘（engine/view3d.py），操作习惯对齐 AutoCAD/SketchUp：
+左键旋转、右键/中键平移、滚轮以光标为中心缩放。
+"""
+import os
+import queue
+import subprocess
+import sys
+import threading
+import traceback
+import webbrowser
+
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+if getattr(sys, "frozen", False):
+    BASE = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE = os.path.dirname(os.path.abspath(__file__))
+if BASE not in sys.path:
+    sys.path.insert(0, BASE)
+
+from engine import cli, ocr as ocrmod, shpio, wordrep, rpt  # noqa: E402
+from engine import geom as geommod  # noqa: E402
+from engine import __version__  # noqa: E402
+from engine.view3d import CanvasView  # noqa: E402
+
+APP_TITLE = "地下管线成果质检与三维核查"
+FONT = ("Microsoft YaHei UI", 10)
+FONT_S = ("Microsoft YaHei UI", 9)
+FONT_B = ("Microsoft YaHei UI", 12, "bold")
+FONT_M = ("Consolas", 9)
+
+LV_COLOR = {"A": "#b00020", "B": "#a15c00", "C": "#0d47a1",
+            "MANUAL": "#4a4f57", "OK": "#1b5e20"}
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.q = queue.Queue()
+        self.running = False
+        self.results = []           # [(ctx, findings)]
+        self.cur = None             # 当前选中 (ctx, findings)
+        self.out_dir = None
+        self.report = None
+        self.clashes = []           # 撞管检测结果
+        self.sel_line = None        # 当前选中的管线段
+        self._shp = None            # 当前项目的 SHP 数据
+        self._shp_dir = ""
+        self._pmap = {}             # GID → 管点
+
+        root.title(f"{APP_TITLE}  v{__version__}")
+        root.geometry("1360x860")
+        root.minsize(1080, 700)
+
+        style = ttk.Style()
+        try:
+            style.theme_use("vista")
+        except tk.TclError:
+            pass
+        style.configure(".", font=FONT)
+        style.configure("TNotebook.Tab", font=FONT, padding=(16, 6))
+        style.configure("Tit.TLabel", font=FONT_B)
+        style.configure("Hint.TLabel", foreground="#5b6675", font=FONT_S)
+        style.configure("Run.TButton", font=("Microsoft YaHei UI", 10, "bold"))
+        style.configure("Treeview", font=FONT_S, rowheight=24)
+        style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"))
+
+        self._build_toolbar()
+        self._build_body()
+        self._build_status()
+
+        self.refresh_engine()
+        # 全局 Esc：任何焦点下都能退出拉框，避免「图形不能平移」卡住
+        root.bind("<Escape>", self._on_esc)
+        self.root.after(120, self.pump)
+
+    def _on_esc(self, _e=None):
+        if getattr(self.gv, "box_mode", False) or self.gv._box_start:
+            self.gv.set_box_mode(False)
+            self.var_status.set("已退出拉框选线，可正常平移/旋转")
+            return "break"
+
+    # ══════════════════ 顶部 ══════════════════
+    def _build_toolbar(self):
+        bar = ttk.Frame(self.root)
+        bar.pack(fill="x", padx=12, pady=(10, 4))
+
+        ttk.Label(bar, text="项目目录").pack(side="left")
+        self.var_dir = tk.StringVar()
+        ttk.Entry(bar, textvariable=self.var_dir, font=FONT_S).pack(
+            side="left", fill="x", expand=True, padx=6)
+        ttk.Button(bar, text="浏览…", width=7, command=self.pick_dir).pack(side="left")
+
+        self.btn_run = ttk.Button(bar, text="开始检查", width=11, style="Run.TButton",
+                                  command=self.start)
+        self.btn_run.pack(side="left", padx=(8, 0))
+        self.btn_word = ttk.Button(bar, text="导出 Word", width=11, state="disabled",
+                                   command=self.export_word)
+        self.btn_word.pack(side="left", padx=4)
+        self.btn_html = ttk.Button(bar, text="意见书 HTML", width=11, state="disabled",
+                                   command=self.open_out)
+        self.btn_html.pack(side="left")
+        self.btn_folder = ttk.Button(bar, text="输出目录", width=9, state="disabled",
+                                     command=self.open_folder)
+        self.btn_folder.pack(side="left", padx=4)
+
+        # 第二行：选项
+        opt = ttk.Frame(self.root)
+        opt.pack(fill="x", padx=12, pady=(0, 6))
+        self.var_ocr = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt, text="识别扫描件", variable=self.var_ocr,
+                        command=self.toggle_ocr).pack(side="left")
+        ttk.Label(opt, text="  分辨率", style="Hint.TLabel").pack(side="left")
+        self.var_dpi = tk.StringVar(value="300")
+        self.cb_dpi = ttk.Combobox(opt, textvariable=self.var_dpi, width=5, state="readonly",
+                                   values=("200", "300", "400"))
+        self.cb_dpi.pack(side="left", padx=3)
+        ttk.Label(opt, text="证书页数", style="Hint.TLabel").pack(side="left", padx=(10, 0))
+        self.var_pages = tk.StringVar(value="6")
+        self.sp_pages = ttk.Spinbox(opt, textvariable=self.var_pages, width=4, from_=1, to=30)
+        self.sp_pages.pack(side="left", padx=3)
+
+        self.lbl_ocr = ttk.Label(opt, text="", style="Hint.TLabel")
+        self.lbl_ocr.pack(side="right")
+
+    # ══════════════════ 主体 ══════════════════
+    def _build_body(self):
+        nb = ttk.Notebook(self.root)
+        nb.pack(fill="both", expand=True, padx=12, pady=4)
+        self.nb = nb
+
+        self.tab_issue = ttk.Frame(nb)
+        self.tab_view = ttk.Frame(nb)
+        self.tab_stat = ttk.Frame(nb)
+        self.tab_log = ttk.Frame(nb)
+        nb.add(self.tab_issue, text="检查与问题")
+        nb.add(self.tab_view, text="图形与核查")
+        nb.add(self.tab_stat, text="数据概览")
+        nb.add(self.tab_log, text="运行日志")
+
+        self._build_issue_tab()
+        self._build_view_tab()
+        self._build_stat_tab()
+        self._build_log_tab()
+
+    # ── 页1：项目 + 问题 ──
+    def _build_issue_tab(self):
+        pw = ttk.PanedWindow(self.tab_issue, orient="horizontal")
+        pw.pack(fill="both", expand=True, padx=2, pady=4)
+
+        left = ttk.Frame(pw, width=260)
+        pw.add(left, weight=0)
+        ttk.Label(left, text="项目", style="Hint.TLabel").pack(anchor="w", padx=6, pady=(4, 2))
+        self.tv_proj = ttk.Treeview(left, columns=("a", "bc"), show="tree headings",
+                                    height=18)
+        self.tv_proj.heading("#0", text="项目 / 编号")
+        self.tv_proj.heading("a", text="A")
+        self.tv_proj.heading("bc", text="B/C")
+        self.tv_proj.column("#0", width=190)
+        self.tv_proj.column("a", width=34, anchor="center")
+        self.tv_proj.column("bc", width=48, anchor="center")
+        self.tv_proj.pack(fill="both", expand=True, padx=6, pady=2)
+        self.tv_proj.bind("<<TreeviewSelect>>", self.on_pick_project)
+        self.tv_proj.tag_configure("A", foreground="#b00020")
+        self.tv_proj.tag_configure("PASS", foreground="#1b5e20")
+
+        right = ttk.Frame(pw)
+        pw.add(right, weight=1)
+        head = ttk.Frame(right)
+        head.pack(fill="x", padx=6, pady=(4, 2))
+        self.lbl_proj = ttk.Label(head, text="（尚未检查）", style="Tit.TLabel")
+        self.lbl_proj.pack(side="left")
+        self.lbl_count = ttk.Label(head, text="", style="Hint.TLabel")
+        self.lbl_count.pack(side="left", padx=12)
+
+        cols = ("lv", "grp", "title", "ev", "cl")
+        self.tv_issue = ttk.Treeview(right, columns=cols, show="headings")
+        for c, t, w, anchor in (("lv", "级别", 64, "center"), ("grp", "分类", 66, "center"),
+                                ("title", "问题", 250, "w"), ("ev", "核查依据（证据）", 560, "w"),
+                                ("cl", "条款", 130, "w")):
+            self.tv_issue.heading(c, text=t)
+            self.tv_issue.column(c, width=w, anchor=anchor,
+                                 stretch=(c in ("ev",)))
+        vs = ttk.Scrollbar(right, orient="vertical", command=self.tv_issue.yview)
+        self.tv_issue.configure(yscrollcommand=vs.set)
+        vs.pack(side="right", fill="y", pady=2)
+        self.tv_issue.pack(fill="both", expand=True, padx=(6, 0), pady=2)
+        for lv, col in LV_COLOR.items():
+            self.tv_issue.tag_configure(lv, foreground=col)
+        self.tv_issue.bind("<Double-1>", self.show_detail)
+
+        self.txt_detail = tk.Text(right, height=5, wrap="word", font=FONT_S,
+                                  bg="#f7f9fb", relief="flat", padx=8, pady=6)
+        self.txt_detail.pack(fill="x", padx=6, pady=(2, 6))
+
+    # ── 页2：图形与核查（2D/3D + 表 + 统计 + 纵断面 + 导出）──
+    def _build_view_tab(self):
+        # 行1：模式 / 视角 / 字号 / 夸张
+        bar = ttk.Frame(self.tab_view)
+        bar.pack(fill="x", padx=6, pady=(6, 2))
+
+        ttk.Label(bar, text="视图", style="Hint.TLabel").pack(side="left")
+        self.var_mode = tk.StringVar(value="3d")
+        for txt, val in (("2D 平面", "2d"), ("3D 立体", "3d")):
+            ttk.Radiobutton(bar, text=txt, value=val, variable=self.var_mode,
+                            command=self.on_mode).pack(side="left", padx=(4, 0))
+
+        ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=8)
+        self.btn_fit = ttk.Button(bar, text="全图", width=6, command=lambda: self.gv.fit())
+        self.btn_fit.pack(side="left")
+        self.btn_reset = ttk.Button(bar, text="复位", width=6,
+                                    command=lambda: self.gv.reset_view())
+        self.btn_reset.pack(side="left", padx=2)
+        for txt, fn in (("俯视", lambda: self.set_view(-90, 89)),
+                        ("斜视", lambda: self.set_view(-30, 32)),
+                        ("北向", lambda: self.set_view(0, 6)),
+                        ("东向", lambda: self.set_view(-90, 6))):
+            ttk.Button(bar, text=txt, width=5, command=fn).pack(side="left", padx=1)
+
+        ttk.Label(bar, text="字号", style="Hint.TLabel").pack(side="left", padx=(10, 2))
+        self.var_font = tk.StringVar(value="8")
+        fsb = ttk.Spinbox(bar, from_=4, to=40, width=4, textvariable=self.var_font,
+                          command=self.apply_view_opts)
+        fsb.pack(side="left")
+        fsb.bind("<Return>", lambda e: self.apply_view_opts())
+        fsb.bind("<FocusOut>", lambda e: self.apply_view_opts())
+        self.var_labelall = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text="标注全显", variable=self.var_labelall,
+                        command=self.apply_view_opts).pack(side="left", padx=(3, 0))
+        ttk.Label(bar, text="竖向夸张", style="Hint.TLabel").pack(side="left", padx=(8, 2))
+        self.var_exag = tk.StringVar(value="8")
+        ttk.Spinbox(bar, from_=1, to=30, width=3, textvariable=self.var_exag,
+                    command=self.apply_view_opts).pack(side="left")
+
+        self.lbl_vinfo = ttk.Label(bar, text="", style="Hint.TLabel")
+        self.lbl_vinfo.pack(side="right")
+
+        # 行2：显示开关（对齐原工具四项 + 点/井室/网格）
+        bar2 = ttk.Frame(self.tab_view)
+        bar2.pack(fill="x", padx=6, pady=(0, 4))
+        ttk.Label(bar2, text="显示", style="Hint.TLabel").pack(side="left")
+        self.var_name = tk.BooleanVar(value=True)
+        self.var_dia = tk.BooleanVar(value=True)
+        self.var_bottom = tk.BooleanVar(value=False)
+        self.var_ground = tk.BooleanVar(value=False)
+        self.var_pts = tk.BooleanVar(value=True)
+        self.var_wells = tk.BooleanVar(value=True)
+        self.var_grid = tk.BooleanVar(value=True)
+        for txt, v in (("点号", self.var_name), ("管径", self.var_dia),
+                       ("井底标高", self.var_bottom), ("地面高程", self.var_ground),
+                       ("管线点", self.var_pts), ("井室", self.var_wells),
+                       ("地面网格", self.var_grid)):
+            ttk.Checkbutton(bar2, text=txt, variable=v,
+                            command=self.apply_view_opts).pack(side="left", padx=4)
+        ttk.Label(bar2, text="（实测点 ●  连接既有井 ○）",
+                  style="Hint.TLabel").pack(side="left", padx=10)
+
+        # 行3：按类别显示（类别随项目不同，载入时动态生成）
+        bar3 = ttk.Frame(self.tab_view)
+        bar3.pack(fill="x", padx=6, pady=(0, 4))
+        ttk.Label(bar3, text="按类别显示", style="Hint.TLabel").pack(side="left")
+        self.type_bar = ttk.Frame(bar3)
+        self.type_bar.pack(side="left", padx=4)
+        self.type_vars = {}
+        ttk.Button(bar3, text="全选", width=6,
+                   command=lambda: self.set_types(None)).pack(side="left", padx=2)
+        ttk.Button(bar3, text="全不选", width=7,
+                   command=lambda: self.set_types(set())).pack(side="left", padx=2)
+        self.lbl_typeinfo = ttk.Label(bar3, text="", style="Hint.TLabel")
+        self.lbl_typeinfo.pack(side="right")
+
+        # 主体：左=图形/表/统计，右=属性/工具
+        pw = ttk.PanedWindow(self.tab_view, orient="horizontal")
+        pw.pack(fill="both", expand=True, padx=6, pady=(0, 4))
+        left = ttk.Notebook(pw)
+        pw.add(left, weight=4)
+
+        gfx = ttk.Frame(left)
+        left.add(gfx, text=" 图形 ")
+        self.gv = CanvasView(gfx, on_status=self.on_view_status,
+                             on_pick=self.on_view_pick, on_box=self.on_box_select,
+                             on_box_mode=self.on_box_mode)
+        self.view = self.gv                      # 兼容旧引用
+        self.gv.pack(fill="both", expand=True)
+
+        # 撞管结果表停靠在图形下方（同屏看平面，与原工具一致）
+        self.clash_frame = ttk.Frame(gfx)
+        self.tv_clash = ttk.Treeview(self.clash_frame, show="headings", height=6)
+        self.tv_clash.pack(fill="both", expand=True)
+        self.tv_clash["columns"] = ("idx", "kind", "a", "b", "gap", "pos")
+        for col, (txt, w, anc) in {"idx": ("序号", 44, "center"),
+                                   "kind": ("判定", 88, "center"),
+                                   "a": ("管线①", 130, "w"), "b": ("管线②", 130, "w"),
+                                   "gap": ("净距(m)", 80, "center"),
+                                   "pos": ("交叉位置(东,北)", 170, "w")}.items():
+            self.tv_clash.heading(col, text=txt)
+            self.tv_clash.column(col, width=w, anchor=anc)
+        self.tv_clash.bind("<<TreeviewSelect>>", self.on_clash_pick)
+
+        self.tv_gline = self._geo_table(left, " 管线段 ")
+        self.tv_gpt = self._geo_table(left, " 管线点 ")
+        self._build_gstat(left)
+        self._build_gsum(left)
+
+        # 右栏
+        right = ttk.Frame(pw, width=250)
+        pw.add(right, weight=0)
+        head = ttk.Frame(right)
+        head.pack(fill="x", pady=(4, 2))
+        ttk.Label(head, text="属性", style="Tit.TLabel").pack(side="left")
+        self.lbl_attr = ttk.Label(head, text="（点击图形要素）", style="Hint.TLabel")
+        self.lbl_attr.pack(side="left", padx=6)
+        self.attr = tk.Text(right, wrap="word", width=32, height=14, font=FONT_M,
+                            relief="flat", bg="#f7f9fb", padx=6, pady=6)
+        self.attr.pack(fill="both", expand=False, padx=(0, 2))
+
+        nb2 = ttk.Notebook(right)
+        nb2.pack(fill="both", expand=True, pady=(6, 2), padx=(0, 2))
+        self._build_legend_tab(nb2)
+        self._build_clash_tab(nb2)
+        self._build_export_tab(nb2)
+
+    def _geo_table(self, parent, title):
+        tv = ttk.Treeview(parent, show="headings")
+        tv["columns"] = ("idx", "type", "dia", "name", "x", "y", "gh", "bh", "extra")
+        for col, (txt, w, anc) in {
+                "idx": ("序号", 44, "center"), "type": ("类别", 46, "center"),
+                "dia": ("管径mm", 60, "center"), "name": ("点号/ID", 110, "w"),
+                "x": ("纵坐标X", 95, "e"), "y": ("横坐标Y", 95, "e"),
+                "gh": ("地面高程", 78, "e"), "bh": ("井底高程", 78, "e"),
+                "extra": ("其他", 200, "w")}.items():
+            tv.heading(col, text=txt)
+            tv.column(col, width=w, anchor=anc)
+        parent.add(tv, text=title)
+        tv.bind("<<TreeviewSelect>>", self.on_table_pick)
+        return tv
+
+    def _build_gstat(self, parent):
+        fr = ttk.Frame(parent)
+        parent.add(fr, text=" 管长统计 ")
+        self.tv_gstat = ttk.Treeview(fr, show="headings", height=9)
+        self.tv_gstat.pack(fill="x", padx=2, pady=2)
+        self.tv_gstat["columns"] = ("type", "dia", "cnt", "len", "pct")
+        for col, (txt, w, anc) in {"type": ("类别", 90, "center"),
+                                   "dia": ("管径(mm)", 100, "center"),
+                                   "cnt": ("段数", 80, "center"),
+                                   "len": ("长度(m)", 110, "e"),
+                                   "pct": ("占比", 90, "center")}.items():
+            self.tv_gstat.heading(col, text=txt)
+            self.tv_gstat.column(col, width=w, anchor=anc)
+        self.txt_gcon = tk.Text(fr, wrap="word", height=7, font=FONT_S,
+                                relief="flat", bg="#f7f9fb", padx=8, pady=6)
+        self.txt_gcon.pack(fill="both", expand=True, padx=2, pady=2)
+        row = ttk.Frame(fr)
+        row.pack(fill="x", padx=2, pady=2)
+        ttk.Button(row, text="导出统计报表(HTML)",
+                   command=lambda: self.export_html("stats")).pack(side="right")
+
+    def _build_gsum(self, parent):
+        fr = ttk.Frame(parent)
+        parent.add(fr, text=" 长度表 ")
+        self.tv_gsum = ttk.Treeview(fr, show="headings", height=18)
+        self.tv_gsum.pack(fill="both", expand=True, padx=2, pady=2)
+        self.tv_gsum["columns"] = ("k", "v")
+        self.tv_gsum.heading("k", text="统计类型")
+        self.tv_gsum.column("k", width=300, anchor="w")
+        self.tv_gsum.heading("v", text="统计结果")
+        self.tv_gsum.column("v", width=180, anchor="e")
+        ttk.Button(fr, text="导出长度表(HTML)",
+                   command=lambda: self.export_html("summary")).pack(anchor="e", padx=2, pady=4)
+
+    def _build_legend_tab(self, nb):
+        fr = ttk.Frame(nb)
+        nb.add(fr, text=" 图例 ")
+        for k, c in geommod.TYPE_COLOR.items():
+            row = ttk.Frame(fr)
+            row.pack(fill="x", padx=6, pady=1)
+            tk.Canvas(row, width=22, height=6, bg=c, highlightthickness=0).pack(side="left")
+            ttk.Label(row, text=" " + geommod.TYPE_NAME.get(k, k),
+                      style="Hint.TLabel").pack(side="left")
+        ttk.Separator(fr).pack(fill="x", padx=6, pady=8)
+        for txt, col in (("撞管（立面重叠）", "#c0392b"), ("净距不足", "#e67e22"),
+                         ("选中高亮", "#f39c12")):
+            row = ttk.Frame(fr)
+            row.pack(fill="x", padx=6, pady=1)
+            tk.Canvas(row, width=22, height=6, bg=col, highlightthickness=0).pack(side="left")
+            ttk.Label(row, text=" " + txt, style="Hint.TLabel").pack(side="left")
+
+    def _build_clash_tab(self, nb):
+        fr = ttk.Frame(nb)
+        nb.add(fr, text=" 净距分析 ")
+        ttk.Label(fr, text="垂直净距阈值 (m)", style="Hint.TLabel").pack(anchor="w", padx=6,
+                                                                     pady=(6, 2))
+        row = ttk.Frame(fr)
+        row.pack(fill="x", padx=6)
+        self.var_thr = tk.StringVar(value="0.30")
+        ttk.Spinbox(row, textvariable=self.var_thr, width=6, from_=0.0, to=2.0,
+                    increment=0.05).pack(side="left")
+        ttk.Button(fr, text="开始撞管检测", command=self.run_clash).pack(fill="x", padx=6, pady=6)
+        self.lbl_clash = ttk.Label(fr, text="", style="Hint.TLabel", wraplength=210,
+                                   justify="left")
+        self.lbl_clash.pack(anchor="w", padx=6)
+        ttk.Separator(fr).pack(fill="x", padx=6, pady=8)
+        ttk.Label(fr, text="纵断面", style="Hint.TLabel").pack(anchor="w", padx=6)
+        rowt = ttk.Frame(fr)
+        rowt.pack(fill="x", padx=6, pady=(2, 4))
+        ttk.Label(rowt, text="接头容差", style="Hint.TLabel").pack(side="left")
+        self.var_tol = tk.StringVar(value=f"{geommod.JUNC_TOL:g}")
+        tbs = ttk.Spinbox(rowt, textvariable=self.var_tol, width=5, from_=0.0,
+                          to=50.0, increment=1.0)
+        tbs.pack(side="left", padx=4)
+        ttk.Label(rowt, text="m", style="Hint.TLabel").pack(side="left")
+        self.btn_prof = ttk.Button(fr, text="纵断面（整条管线）", state="disabled",
+                                   command=self.show_profile)
+        self.btn_prof.pack(fill="x", padx=6, pady=2)
+        self.btn_profseg = ttk.Button(fr, text="纵断面（仅本段）", state="disabled",
+                                      command=lambda: self.show_profile(False))
+        self.btn_profseg.pack(fill="x", padx=6, pady=2)
+        self.btn_profbox = ttk.Button(fr, text="纵断面（拉框多选）", state="disabled",
+                                      command=self.start_box_profile)
+        self.btn_profbox.pack(fill="x", padx=6, pady=2)
+        ttk.Label(fr, text="同类管线两端点相距 ≤ 接头容差 即视为同一条管线"
+                           "（不必井号一致）；\n遇三通按走向最顺接主线，其余记为支管，"
+                           "剖面里画一个圆；\n拉框多选每类只出一条，断档用「断 x m」标记跳接。",
+                  style="Hint.TLabel", wraplength=210,
+                  justify="left").pack(anchor="w", padx=6, pady=(2, 0))
+
+    def _build_export_tab(self, nb):
+        fr = ttk.Frame(nb)
+        nb.add(fr, text=" 导出 ")
+        for txt, cmd in (("导出 DXF（含风险点）", self.export_dxf),
+                         ("导出 SHP（同入库结构）", self.export_shp),
+                         ("撞管检测报告 (HTML)", lambda: self.export_html("clash")),
+                         ("统计报表 (HTML)", lambda: self.export_html("stats")),
+                         ("长度汇总表 (HTML)", lambda: self.export_html("summary"))):
+            ttk.Button(fr, text=txt, command=cmd).pack(fill="x", padx=6, pady=3)
+        ttk.Separator(fr).pack(fill="x", padx=6, pady=6)
+        ttk.Label(fr, text="DXF 文字样式为国标字体\n（gbenor.shx + 长仿宋），\n"
+                           "中文 CAD 打开不乱码；\n风险点位于「风险点标记」图层。",
+                  style="Hint.TLabel", justify="left").pack(anchor="w", padx=6)
+
+    # ── 页3：数据概览 ──
+    def _build_stat_tab(self):
+        top = ttk.Frame(self.tab_stat)
+        top.pack(fill="x", padx=6, pady=(6, 2))
+        ttk.Label(top, text="项目汇总", style="Tit.TLabel").pack(side="left")
+
+        cols = ("name", "no", "pts", "lines", "areas", "len", "tbl", "a", "b", "c")
+        self.tv_stat = ttk.Treeview(self.tab_stat, columns=cols, show="headings", height=10)
+        heads = ("项目名称", "项目编号", "管线点", "管段", "井室面", "报告总长(m)",
+                 "成果表点", "A", "B", "C")
+        widths = (280, 150, 70, 64, 70, 100, 84, 44, 44, 44)
+        for c, t, w in zip(cols, heads, widths):
+            self.tv_stat.heading(c, text=t)
+            self.tv_stat.column(c, width=w,
+                                anchor="w" if c in ("name", "no") else "center")
+        self.tv_stat.pack(fill="x", padx=6, pady=4)
+
+        ttk.Label(self.tab_stat, text="分径长度（报告汇总表 ↔ 入库数据）",
+                  style="Tit.TLabel").pack(anchor="w", padx=6, pady=(12, 2))
+        cols2 = ("typ", "dia", "rep", "db", "diff")
+        self.tv_len = ttk.Treeview(self.tab_stat, columns=cols2, show="headings", height=8)
+        for c, t, w in (("typ", "管线种类", 120), ("dia", "管径(mm)", 90),
+                        ("rep", "报告长度(m)", 110), ("db", "入库长度(m)", 110),
+                        ("diff", "差值(m)", 90)):
+            self.tv_len.heading(c, text=t)
+            self.tv_len.column(c, width=w, anchor="center")
+        self.tv_len.pack(fill="x", padx=6, pady=2)
+
+    # ── 页4：日志 ──
+    def _build_log_tab(self):
+        self.txt = tk.Text(self.tab_log, wrap="word", font=FONT_M, bg="#1e1e1e",
+                           fg="#d4d4d4", insertbackground="#d4d4d4", relief="flat",
+                           padx=8, pady=6)
+        sb = ttk.Scrollbar(self.tab_log, command=self.txt.yview)
+        self.txt.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.txt.pack(side="left", fill="both", expand=True)
+        self.txt.tag_configure("ok", foreground="#7ec699")
+        self.txt.tag_configure("warn", foreground="#e6c07b")
+        self.txt.tag_configure("err", foreground="#f48771")
+        self.txt.tag_configure("dim", foreground="#8a8a8a")
+
+    def _build_status(self):
+        bar = ttk.Frame(self.root)
+        bar.pack(fill="x", side="bottom", padx=12, pady=(0, 8))
+        self.var_status = tk.StringVar(value="就绪")
+        ttk.Label(bar, textvariable=self.var_status, style="Hint.TLabel").pack(side="left")
+        self.var_view = tk.StringVar(value="")
+        ttk.Label(bar, textvariable=self.var_view, style="Hint.TLabel").pack(side="right")
+
+    # ══════════════════ 环境 ══════════════════
+    def refresh_engine(self):
+        try:
+            st = ocrmod.status()
+        except Exception as e:  # noqa: BLE001
+            st = {"available": False, "message": str(e)}
+        if st.get("available"):
+            self.lbl_ocr.configure(text=f"OCR 引擎：可用（{st.get('lang')}）",
+                                   foreground="#197a3d")
+        else:
+            self.lbl_ocr.configure(text=f"OCR 引擎：不可用 — {st.get('message', '')}",
+                                   foreground="#b00020")
+            self.var_ocr.set(False)
+            self.toggle_ocr()
+
+    def toggle_ocr(self):
+        on = self.var_ocr.get()
+        self.cb_dpi.configure(state="readonly" if on else "disabled")
+        self.sp_pages.configure(state="normal" if on else "disabled")
+
+    def pick_dir(self):
+        d = filedialog.askdirectory(title="选择待检查项目目录")
+        if d:
+            self.var_dir.set(os.path.normpath(d))
+
+    # ══════════════════ 运行检查 ══════════════════
+    def start(self):
+        if self.running:
+            return
+        d = self.var_dir.get().strip().strip('"')
+        if not d or not os.path.isdir(d):
+            messagebox.showwarning("目录无效", "请选择有效的项目目录。")
+            return
+        self.running = True
+        self.btn_run.configure(state="disabled", text="检查中…")
+        for b in (self.btn_word, self.btn_html, self.btn_folder):
+            b.configure(state="disabled")
+        self.txt.delete("1.0", "end")
+        self.var_status.set("检查中…")
+        self.tv_issue.delete(*self.tv_issue.get_children())
+        self.tv_proj.delete(*self.tv_proj.get_children())
+
+        opt = {"enabled": bool(self.var_ocr.get()),
+               "dpi": int(self.var_dpi.get() or 300),
+               "cert_pages": int(self.var_pages.get() or 6),
+               "check_pages": 3, "report_pages": 2, "verbose": True}
+        threading.Thread(target=self._work, args=(d, opt), daemon=True).start()
+
+    def _work(self, d, opt):
+        old_log = cli.log
+        cli.log = lambda m: self.q.put(("log", str(m)))
+        try:
+            files = cli.run(d, None, opt)
+            self.q.put(("done", (files, cli.LAST_RESULTS)))
+        except Exception:  # noqa: BLE001
+            self.q.put(("error", traceback.format_exc()))
+        finally:
+            cli.log = old_log
+
+    def pump(self):
+        try:
+            while True:
+                kind, payload = self.q.get_nowait()
+                if kind == "log":
+                    tag = None
+                    if "  → " in payload:
+                        tag = "ok"
+                    elif "[A]" in payload or "Traceback" in payload:
+                        tag = "err"
+                    self.log(payload, tag)
+                elif kind == "done":
+                    self.on_done(*payload)
+                elif kind == "error":
+                    self.log(payload, "err")
+                    self.var_status.set("出错")
+                    self.btn_run.configure(state="normal", text="开始检查")
+                    self.running = False
+                    messagebox.showerror("检查失败", "运行中出错，详见日志。")
+        except queue.Empty:
+            pass
+        self.root.after(120, self.pump)
+
+    def on_done(self, files, results):
+        self.running = False
+        self.btn_run.configure(state="normal", text="开始检查")
+        self.results = results or []
+        if not files:
+            self.var_status.set("未发现项目")
+            messagebox.showwarning("未发现项目",
+                                   "所选目录下没有找到含《成果报告》的项目文件夹。")
+            return
+        self.out_dir = os.path.dirname(files[0])
+        self.report = next((f for f in files if "汇总" in os.path.basename(f)), files[0])
+        for b in (self.btn_word, self.btn_html, self.btn_folder):
+            b.configure(state="normal")
+        self.fill_projects()
+        self.fill_stats()
+        self.var_status.set(f"完成：{len(self.results)} 个项目")
+        self.log(f"\n完成，共生成 {len(files)} 个文件。", "ok")
+        if self.results:
+            self.tv_proj.selection_set(self.tv_proj.get_children()[0])
+
+    # ══════════════════ 填充 ══════════════════
+    def fill_projects(self):
+        self.tv_proj.delete(*self.tv_proj.get_children())
+        for i, (ctx, fs) in enumerate(self.results):
+            rep = ctx.get("rep") or {}
+            name = rep.get("project_name") or ctx["name"]
+            no = rep.get("project_no") or "—"
+            c = {k: sum(1 for f in fs if f["level"] == k) for k in ("A", "B", "C")}
+            tag = "A" if c["A"] else "PASS"
+            self.tv_proj.insert("", "end", iid=str(i), text=f"{name}\n  {no}",
+                                values=(c["A"], f"{c['B']}/{c['C']}"), tags=(tag,))
+
+    def on_pick_project(self, _e=None):
+        sel = self.tv_proj.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        ctx, fs = self.results[idx]
+        self.cur = (ctx, fs)
+        rep = ctx.get("rep") or {}
+        self.lbl_proj.configure(text=rep.get("project_name") or ctx["name"])
+        c = {k: sum(1 for f in fs if f["level"] == k) for k in ("A", "B", "C", "OK", "MANUAL")}
+        self.lbl_count.configure(
+            text=f"A {c['A']} · B {c['B']} · C {c['C']} · 人工 {c['MANUAL']} · 通过 {c['OK']}")
+        order = {"A": 0, "B": 1, "C": 2, "MANUAL": 3, "OK": 4}
+        self.tv_issue.delete(*self.tv_issue.get_children())
+        for f in sorted(fs, key=lambda x: (order[x["level"]], x.get("group", ""))):
+            self.tv_issue.insert("", "end", values=(
+                {"A": "A 必改", "B": "B 完善", "C": "C 提示",
+                 "MANUAL": "人工", "OK": "通过"}[f["level"]],
+                f.get("group", ""), f["title"], f.get("evidence", ""),
+                f.get("clause", "")), tags=(f["level"],))
+        # 载入三维
+        self.load_view(ctx)
+
+    def fill_stats(self):
+        self.tv_stat.delete(*self.tv_stat.get_children())
+        for ctx, fs in self.results:
+            rep = ctx.get("rep") or {}
+            shp = ctx["shp"]
+            c = {k: sum(1 for f in fs if f["level"] == k) for k in ("A", "B", "C")}
+            self.tv_stat.insert("", "end", values=(
+                rep.get("project_name") or ctx["name"],
+                rep.get("project_no") or "—",
+                len(shp["points"]), len(shp["lines"]), len(shp["areas"]),
+                f"{rep.get('total_len') or 0:.2f}" if rep.get("total_len") else "—",
+                len(rep.get("result_rows") or []),
+                c["A"], c["B"], c["C"]))
+
+    def fill_len_table(self, ctx):
+        self.tv_len.delete(*self.tv_len.get_children())
+        rep = ctx.get("rep") or {}
+        shp = ctx["shp"]
+        db = {}
+        for l in shp["lines"]:
+            try:
+                d = int(float(l.get("Height") or 0))
+            except (TypeError, ValueError):
+                d = 0
+            db[d] = db.get(d, 0) + l.get("_len", 0)
+        for r in rep.get("summary_rows") or []:
+            dia = int(r["dia_lo"])
+            dv = db.get(dia, 0.0)
+            self.tv_len.insert("", "end", values=(
+                r["type"], dia, f"{r['length']:.2f}", f"{dv:.2f}",
+                f"{dv - r['length']:+.2f}"))
+
+    # ══════════════════ 图形与核查 ══════════════════
+    def load_view(self, ctx):
+        files = ctx.get("files") or {}
+        d = files.get("shp_dir")
+        if not d:
+            self.var_view.set("该项目未发现 SHP 入库数据")
+            return
+        try:
+            s = shpio.load(d, log=lambda *a: None)
+        except Exception as e:  # noqa: BLE001
+            self.var_view.set(f"SHP 读取失败：{e}")
+            return
+        self._shp = s
+        self._shp_dir = d
+        self._pmap = {geommod.gid(p): p for p in s["points"] if geommod.gid(p)}
+        # 用报告成果表回填点号（入库数据本身不带点号）
+        self._attach_report_names(ctx, s["points"])
+        self.gv.set_data(s["points"], s["lines"], s["areas"])
+        self.gv.set_marks([])
+        self.clashes = []
+        self.sel_line = None
+        self.tv_clash.delete(*self.tv_clash.get_children())
+        self.clash_frame.pack_forget()
+        for b in (self.btn_prof, self.btn_profbox, self.btn_profseg):
+            b.configure(state="normal")
+        self.rebuild_type_bar()
+        self.apply_view_opts()
+        self.fill_geo_tables()
+        self.fill_gstats()
+        self.fill_gsum()
+        self.attr.delete("1.0", "end")
+        n = (f"点 {len(s['points'])} · 线 {len(s['lines'])} · 面 {len(s['areas'])}")
+        self.lbl_vinfo.configure(text=n)
+        self.var_view.set(n)
+        self.fill_len_table(ctx)
+
+    def _attach_report_names(self, ctx, points):
+        """把报告成果表的点号按坐标匹配到入库点（容差 0.006 m）。"""
+        rep = ctx.get("rep") or {}
+        rows = rep.get("result_rows") or []
+        if not rows or not points:
+            return
+        try:
+            idx = shpio.tol_index(points)
+        except Exception:  # noqa: BLE001
+            return
+        hit = 0
+        for r in rows:
+            nm = r.get("name")
+            e, n = r.get("east"), r.get("north")
+            if not nm or e is None or n is None:
+                continue
+            for p in shpio.near(idx, e, n):
+                if not p.get("_name"):
+                    p["_name"] = nm
+                    hit += 1
+        if hit:
+            self.log(f"   点号回填：{hit} 个（报告成果表 ↔ 入库点坐标匹配）", "dim")
+
+    def on_mode(self):
+        m = self.var_mode.get()
+        self.gv.set_mode(m)
+        self.var_status.set("2D 平面：左键平移 · 滚轮缩放 · Ctrl+左键拉框选线"
+                            if m == "2d" else
+                            "3D 立体：左键旋转 · 右键/中键平移 · 滚轮缩放")
+
+    def apply_view_opts(self):
+        v = self.gv
+        try:
+            v.exag = max(1.0, min(30.0, float(self.var_exag.get())))
+        except (tk.TclError, ValueError):
+            v.exag = 8.0
+        try:
+            v.font_size = max(4, min(40, int(float(self.var_font.get()))))
+        except (tk.TclError, ValueError):
+            v.font_size = 8
+        v.label_all = bool(self.var_labelall.get())
+        v.show_name = bool(self.var_name.get())
+        v.show_dia = bool(self.var_dia.get())
+        v.show_bottom = bool(self.var_bottom.get())
+        v.show_ground = bool(self.var_ground.get())
+        v.show_points = bool(self.var_pts.get())
+        v.show_wells = bool(self.var_wells.get())
+        v.show_grid = bool(self.var_grid.get())
+        v.refresh_labels()
+
+    def set_view(self, yaw_deg, pitch_deg):
+        import math
+        if self.gv.mode == "2d":
+            self.gv.fit()
+            return
+        self.gv.yaw = math.radians(yaw_deg)
+        self.gv.pitch = math.radians(pitch_deg)
+        self.gv.fit()
+
+    # ── 按类别显示 ──
+    def rebuild_type_bar(self):
+        """按当前项目的实际类别重建勾选条（类别随项目不同）。"""
+        for w in self.type_bar.winfo_children():
+            w.destroy()
+        self.type_vars = {}
+        cnt = {}
+        try:
+            cnt = self.gv.type_counts()
+        except Exception:                     # noqa: BLE001
+            cnt = {}
+        for t in sorted(cnt):
+            v = tk.BooleanVar(value=True)
+            self.type_vars[t] = v
+            col = geommod.TYPE_COLOR.get(t, "#34495e")
+            tk.Checkbutton(self.type_bar, text=geommod.TYPE_NAME.get(t, t), variable=v,
+                           fg=col, activeforeground=col, selectcolor="white",
+                           bd=0, highlightthickness=0,
+                           command=self.apply_types).pack(side="left", padx=3)
+        self.update_type_info()
+
+    def update_type_info(self):
+        cnt = {}
+        try:
+            cnt = self.gv.type_counts()
+        except Exception:                     # noqa: BLE001
+            cnt = {}
+        n = sum(v[0] for v in cnt.values())
+        L = sum(v[1] for v in cnt.values())
+        vis = [t for t, v in self.type_vars.items() if v.get()]
+        if len(vis) == len(self.type_vars):
+            self.lbl_typeinfo.configure(
+                text=f"全部 {len(cnt)} 类 · {n} 段 · {L:.1f} m")
+        else:
+            ns = sum(cnt.get(t, (0, 0, 0))[0] for t in vis)
+            ls = sum(cnt.get(t, (0, 0, 0))[1] for t in vis)
+            self.lbl_typeinfo.configure(
+                text=f"显示 {len(vis)}/{len(cnt)} 类 · {ns} 段 · {ls:.1f} m")
+
+    def apply_types(self):
+        """勾选变化 → 只显示勾中的类别。"""
+        picked = {t for t, v in self.type_vars.items() if v.get()}
+        self.gv.set_types(None if len(picked) == len(self.type_vars) else picked)
+        self.update_type_info()
+
+    def set_types(self, picked):
+        """picked: None=全选；set()=全不选；set=指定类别。"""
+        if picked is None:
+            for v in self.type_vars.values():
+                v.set(True)
+            self.gv.set_types(None)
+        else:
+            for t, v in self.type_vars.items():
+                v.set(t in picked)
+            self.gv.set_types(picked)
+        self.update_type_info()
+
+    def on_view_status(self, txt):
+        self.var_view.set(txt)
+
+    def on_view_pick(self, kind, obj):
+        """单击图形要素 → 右侧属性面板显示全部字段。"""
+        self.attr.delete("1.0", "end")
+        if obj is None:
+            self.lbl_attr.configure(text="（未选中）")
+            return
+        if kind == "point":
+            self.lbl_attr.configure(text=geommod.name_of(obj) or "管线点")
+            head = f"── 管线点 {geommod.name_of(obj) or geommod.gid(obj)[:8]} ──\n"
+        else:
+            self.lbl_attr.configure(text=f"管段 {geommod.ptype(obj)}")
+            head = (f"── 管线段 {geommod.TYPE_NAME.get(geommod.ptype(obj), geommod.ptype(obj))}"
+                    f" Φ{geommod.dia(obj):g} ──\n")
+            self.sel_line = obj
+            for b in (self.btn_prof, self.btn_profseg, self.btn_profbox):
+                b.configure(state="normal")
+        self.attr.insert("end", head)
+        for k, val in obj.items():
+            if k.startswith("_") or val in ("", None):
+                continue
+            self.attr.insert("end", f"{k:<10}: {val}\n")
+        if kind == "line":
+            self.attr.insert("end", f"\n几何长度: {geommod.line_len(obj):.3f} m\n")
+            self.var_status.set(
+                f"管线段 {geommod.ptype(obj)} Φ{geommod.dia(obj):g} 长 "
+                f"{geommod.line_len(obj):.2f} m — 可点「纵断面(选中管线)」")
+
+    def on_table_pick(self, e):
+        tv = e.widget
+        sel = tv.selection()
+        if not sel:
+            return
+        iid = sel[0]
+        if tv is self.tv_gpt:
+            p = self._pmap.get(iid)
+            if not p:
+                return
+            self.on_view_pick("point", p)
+            self.gv.select(iid, "point")
+            self.gv.zoom_to_point(p)
+        else:
+            ln = next((q for q in self.gv.lines if geommod.gid(q) == iid), None)
+            if not ln:
+                return
+            self.on_view_pick("line", ln)
+            self.gv.select(iid, "line")
+            self.gv.zoom_to_line(ln)
+
+    def on_box_select(self, x0, y0, x1, y1):
+        if self.gv.mode != "2d":
+            messagebox.showinfo("提示", "拉框选线请在 2D 平面模式下使用（视图 → 2D 平面）")
+            return
+        sel = self.gv.lines_in_box(x0, y0, x1, y1)
+        if not sel:
+            self.var_status.set("框选范围内未包含管线段")
+            return
+        from engine.profile import ProfileWin
+        tol = self.cur_tol()
+        paths = geommod.chain_selection(sel, tol=tol)   # 每类只出一条，断档跳接
+        try:
+            fs = int(float(self.var_font.get()))
+        except (tk.TclError, ValueError):
+            fs = 9
+        types = sorted({geommod.ptype(q) for q in sel})
+        n_in = sum(len(p["track"]) for p in paths)
+        n_br = sum(len(p.get("branches") or []) for p in paths)
+        hint = (f"框选 {len(sel)} 段 · " +
+                "、".join(geommod.TYPE_NAME.get(t, t) for t in types) +
+                f" · {len(paths)} 条路径")
+        ProfileWin(self.root, paths, sel, self._pmap, fs,
+                   others=self.gv.lines, title_hint=hint, tol=tol)
+        self.var_status.set(
+            f"框选 {len(sel)} 条管线段 → {len(paths)} 条路径"
+            f"（主线 {n_in} 段 + 支管 {n_br} 处），全部在所选范围内")
+
+    def cur_tol(self):
+        try:
+            return max(0.0, float(self.var_tol.get()))
+        except (tk.TclError, ValueError):
+            return geommod.JUNC_TOL
+
+    def show_profile(self, full=True):
+        if not self.sel_line:
+            messagebox.showinfo("提示", "请先在图形或「管线段」表中选中一条管线段")
+            return
+        from engine.profile import ProfileWin
+        try:
+            fs = int(float(self.var_font.get()))
+        except (tk.TclError, ValueError):
+            fs = 9
+        tol = self.cur_tol()
+        t0 = geommod.ptype(self.sel_line)
+        if full:
+            r = geommod.smart_trace(self.gv.lines, self.sel_line, tol=tol,
+                                    allow_jump=False)
+            path = r
+            track = r["track"]
+            if len(track) <= 1:
+                self.var_status.set(
+                    f"接头容差 {tol:g} m 内没有可接续的同类别管段 → 按单段出图；"
+                    f"可调大「接头容差」再看")
+            hint = (f"{geommod.TYPE_NAME.get(t0, t0)}整条管线 · {len(track)} 段"
+                    if len(track) > 1 else
+                    f"{geommod.TYPE_NAME.get(t0, t0)} Φ{geommod.dia(self.sel_line):g} 单段")
+        else:
+            path = {"track": [(self.sel_line, False)], "gaps": [0.0],
+                    "branches": [], "note": ""}
+            hint = f"{geommod.TYPE_NAME.get(t0, t0)} Φ{geommod.dia(self.sel_line):g} 单段"
+        ProfileWin(self.root, [path], [self.sel_line], self._pmap, fs,
+                   others=self.gv.lines, title_hint=hint, tol=tol)
+
+    def on_box_mode(self, on):
+        """拉框模式开关的回调：按钮文字跟着变，退出后立刻能平移。"""
+        if not hasattr(self, "btn_profbox"):
+            return
+        try:
+            self.btn_profbox.config(
+                text="■ 退出拉框（Esc）" if on else "纵断面（拉框多选）")
+        except tk.TclError:
+            pass
+
+    def start_box_profile(self):
+        if self.gv.mode != "2d":
+            self.var_mode.set("2d")
+            self.on_mode()
+        on = self.gv.set_box_mode(not self.gv.box_mode)
+        self.var_status.set(
+            "拉框选线：在平面图上按住左键拖出矩形，松开即出纵断面；"
+            "Esc 或再点按钮可退出（退出后才能平移）" if on else "已退出拉框选线")
+
+    # ── 表格与统计 ──
+    def fill_geo_tables(self):
+        s = getattr(self, "_shp", None)
+        if not s:
+            return
+        self.tv_gline.delete(*self.tv_gline.get_children())
+        for i, ln in enumerate(s["lines"], 1):
+            sp = self._pmap.get(str(ln.get("StGlobalID") or "").upper())
+            self.tv_gline.insert("", "end", iid=geommod.gid(ln) or f"L{i}", values=(
+                i, geommod.ptype(ln),
+                f"{geommod.dia(ln):g}" if geommod.dia(ln) else "",
+                geommod.gid(ln)[:8],
+                f"{sp['_north']:.3f}" if sp and sp.get("_north") is not None else "",
+                f"{sp['_east']:.3f}" if sp and sp.get("_east") is not None else "",
+                f"{geommod.ground_h(sp):.3f}" if sp and geommod.ground_h(sp) is not None else "",
+                "",
+                f"长{geommod.line_len(ln):.1f}m 埋深{ln.get('StartDeep')}~{ln.get('EndDeep')}"))
+        self.tv_gpt.delete(*self.tv_gpt.get_children())
+        for i, p in enumerate(s["points"], 1):
+            self.tv_gpt.insert("", "end", iid=geommod.gid(p) or f"P{i}", values=(
+                i, geommod.ptype(p), "", geommod.name_of(p),
+                f"{p['_north']:.3f}" if p.get("_north") is not None else "",
+                f"{p['_east']:.3f}" if p.get("_east") is not None else "",
+                f"{geommod.ground_h(p):.3f}" if geommod.ground_h(p) is not None else "",
+                f"{geommod.bottom_h(p):.3f}" if geommod.bottom_h(p) is not None else "",
+                "实测" if str(p.get("PtSource") or "1").strip() == "1" else "连接既有"))
+
+    def fill_gstats(self):
+        s = getattr(self, "_shp", None)
+        if not s:
+            return
+        rows, total = geommod.compute_stats(s["lines"])
+        self.tv_gstat.delete(*self.tv_gstat.get_children())
+        for r in rows:
+            self.tv_gstat.insert("", "end", values=(
+                geommod.TYPE_NAME.get(r["type"], r["type"]), f"{r['dia']:g}",
+                r["count"], f"{r['len']:.1f}", f"{r['pct']:.1f}%"))
+        self.tv_gstat.insert("", "end", values=("合计", "", len(s["lines"]),
+                                               f"{total:.1f}", "100%"))
+        self.txt_gcon.delete("1.0", "end")
+        self.txt_gcon.insert("end", "统计结论：\n" +
+                             geommod.stats_conclusion(s["lines"], rows, total))
+
+    def fill_gsum(self):
+        s = getattr(self, "_shp", None)
+        if not s:
+            return
+        self.tv_gsum.delete(*self.tv_gsum.get_children())
+        for k, v in geommod.compute_summary(s["lines"], s["points"]):
+            self.tv_gsum.insert("", "end", values=(k, v))
+
+    # ── 撞管 ──
+    def run_clash(self):
+        s = getattr(self, "_shp", None)
+        if not s or not s["lines"]:
+            messagebox.showinfo("提示", "请先选中一个含 SHP 数据的项目")
+            return
+        try:
+            thr = float(self.var_thr.get())
+        except (tk.TclError, ValueError):
+            thr = 0.30
+        self.var_status.set("撞管检测中…")
+        self.root.update_idletasks()
+        try:
+            hits = geommod.clash_detect(s["lines"], s["points"], thr)
+        except Exception:  # noqa: BLE001
+            messagebox.showerror("分析失败", traceback.format_exc()[-800:])
+            return
+        self.clashes = hits
+        self.tv_clash.delete(*self.tv_clash.get_children())
+        marks = []
+        for i, c in enumerate(hits, 1):
+            a, b = c["l1"], c["l2"]
+            gt = f"{c['gap']:+.2f}" if c["gap"] is not None else "-"
+            self.tv_clash.insert("", "end", iid=str(i), values=(
+                i, geommod.KIND_ICON[c["kind"]] + geommod.KIND_TXT[c["kind"]],
+                f"{geommod.TYPE_NAME.get(geommod.ptype(a), geommod.ptype(a))} "
+                f"Φ{geommod.dia(a):g}",
+                f"{geommod.TYPE_NAME.get(geommod.ptype(b), geommod.ptype(b))} "
+                f"Φ{geommod.dia(b):g}",
+                gt, f"{c['pos'][0]:.2f}, {c['pos'][1]:.2f}"))
+            if c["kind"] != "ok":
+                z = min(v for v in (c["b1"], c["b2"]) if v is not None) \
+                    if (c["b1"] is not None or c["b2"] is not None) else 0.0
+                col = "#c0392b" if c["kind"] == "clash" else "#e67e22"
+                marks.append((c["pos"][0], c["pos"][1], z,
+                              geommod.KIND_TXT[c["kind"]], col))
+        self.clash_frame.pack(fill="x", side="bottom")
+        self.gv.set_marks(marks[:300])
+        n_c = sum(1 for c in hits if c["kind"] == "clash")
+        n_w = sum(1 for c in hits if c["kind"] == "warn")
+        n_u = sum(1 for c in hits if c["kind"] == "unknown")
+        txt = (f"交叉 {len(hits)} 处\n撞管 {n_c} · 净距不足 {n_w} · 缺高程 {n_u}\n"
+               f"阈值 {thr:.2f} m")
+        self.lbl_clash.configure(text=txt,
+                                 foreground="#b00020" if n_c else
+                                 ("#a15c00" if n_w else "#1b5e20"))
+        self.var_status.set(f"撞管检测完成：交叉 {len(hits)} 处 — 撞管 {n_c}、"
+                            f"净距不足 {n_w}、缺高程 {n_u}。点击下表行可在图上定位")
+
+    def on_clash_pick(self, _e=None):
+        sel = self.tv_clash.selection()
+        if not sel or not self.clashes:
+            return
+        c = self.clashes[int(sel[0]) - 1]
+        self.gv.cx, self.gv.cy = c["pos"][0], c["pos"][1]
+        self.gv.pan_x = self.gv.pan_y = 0.0
+        self.gv.scale = max(self.gv.scale, 6.0)
+        a, b = c["l1"], c["l2"]
+        self.attr.delete("1.0", "end")
+        self.lbl_attr.configure(text=f"交叉点 #{sel[0]}")
+        self.attr.insert("end", f"── 交叉点 #{sel[0]} ──\n")
+        self.attr.insert("end", f"管线①  : {geommod.TYPE_NAME.get(geommod.ptype(a), '')} "
+                               f"Φ{geommod.dia(a):g}"
+                               + (f"  管底≈{c['b1']:.3f}" if c["b1"] is not None else "  缺高程")
+                               + "\n")
+        self.attr.insert("end", f"管线②  : {geommod.TYPE_NAME.get(geommod.ptype(b), '')} "
+                               f"Φ{geommod.dia(b):g}"
+                               + (f"  管底≈{c['b2']:.3f}" if c["b2"] is not None else "  缺高程")
+                               + "\n")
+        self.attr.insert("end", f"垂直净距: {c['gap']:+.3f} m（负=立面重叠）\n"
+                               if c["gap"] is not None else "垂直净距: -\n")
+        self.attr.insert("end", f"判定    : {geommod.KIND_TXT[c['kind']]}\n")
+        self.attr.insert("end", f"位置    : 东 {c['pos'][0]:.3f} / 北 {c['pos'][1]:.3f}\n")
+        self.gv.invalidate()
+
+    # ── 导出 ──
+    def _ask_save(self, default, types):
+        cur = self.cur
+        base = self.out_dir or (cur[0].get("dir") if cur else None) or os.path.expanduser("~")
+        return filedialog.asksaveasfilename(initialdir=base, initialfile=default,
+                                            filetypes=types)
+
+    def export_dxf(self):
+        if not getattr(self, "_shp", None):
+            messagebox.showinfo("提示", "请先选中一个含 SHP 数据的项目")
+            return
+        p = self._ask_save("管线图_含风险点.dxf", [("DXF", "*.dxf")])
+        if not p:
+            return
+        try:
+            from engine import viewexport
+            viewexport.export_dxf(self._shp["lines"], self._shp["points"],
+                                  self.clashes, p)
+        except Exception:  # noqa: BLE001
+            messagebox.showerror("导出失败", traceback.format_exc()[-800:])
+            return
+        self.var_status.set(f"DXF 已导出：{p}")
+        self.log(f"DXF 已导出：{p}", "ok")
+
+    def export_shp(self):
+        if not getattr(self, "_shp", None):
+            messagebox.showinfo("提示", "请先选中一个含 SHP 数据的项目")
+            return
+        d = filedialog.askdirectory(title="选择导出文件夹（生成 管线L.shp / 管点P.shp）")
+        if not d:
+            return
+        try:
+            from engine import viewexport
+            viewexport.export_shp(self._shp["lines"], self._shp["points"],
+                                  self._shp.get("schemas"), self._shp.get("prj"), d)
+        except Exception:  # noqa: BLE001
+            messagebox.showerror("导出失败", traceback.format_exc()[-800:])
+            return
+        self.var_status.set(f"SHP 已导出：{d}")
+        self.log(f"SHP 已导出：{d}", "ok")
+
+    def export_html(self, kind):
+        s = getattr(self, "_shp", None)
+        if not s:
+            messagebox.showinfo("提示", "请先选中一个含 SHP 数据的项目")
+            return
+        from engine import viewexport
+        if kind == "clash":
+            if not self.clashes:
+                self.run_clash()
+            p = self._ask_save("撞管检测报告.html", [("HTML", "*.html")])
+            if not p:
+                return
+            viewexport.build_clash_html(s["lines"], s["points"], self.clashes, p)
+        elif kind == "stats":
+            p = self._ask_save("管线长度统计报表.html", [("HTML", "*.html")])
+            if not p:
+                return
+            rows, total = geommod.compute_stats(s["lines"])
+            viewexport.build_stats_html(s["lines"], rows, total, p)
+        else:
+            p = self._ask_save("管线长度汇总表.html", [("HTML", "*.html")])
+            if not p:
+                return
+            viewexport.build_summary_html(s["lines"], s["points"], p)
+        self.var_status.set(f"已导出：{p}")
+        self.log(f"已导出：{p}", "ok")
+        if messagebox.askyesno("已导出", f"{p}\n\n是否立即打开？"):
+            self._open(p)
+
+    # ══════════════════ 输出 ══════════════════
+    def export_word(self):
+        if not self.results:
+            return
+        try:
+            paths = []
+            for ctx, fs in self.results:
+                paths.append(wordrep.write_project(ctx, fs, self.out_dir))
+            paths.append(wordrep.write_summary(self.results, self.out_dir))
+        except Exception:  # noqa: BLE001
+            messagebox.showerror("导出失败", traceback.format_exc()[-800:])
+            return
+        self.log("导出 Word：", "ok")
+        for p in paths:
+            self.log("   " + p, "ok")
+        if messagebox.askyesno("已导出",
+                               f"已生成 {len(paths)} 个 Word 文件：\n{self.out_dir}\n\n是否立即打开？"):
+            self._open(paths[-1])
+
+    def open_out(self):
+        if self.report:
+            self._open(self.report)
+
+    def open_folder(self):
+        if self.out_dir and os.path.isdir(self.out_dir):
+            self._open(self.out_dir)
+
+    def _open(self, p):
+        try:
+            if os.path.isdir(p):
+                os.startfile(p)  # noqa: S606
+            elif os.name == "nt":
+                os.startfile(p)  # noqa: S606
+            else:
+                webbrowser.open("file:///" + p.replace("\\", "/"))
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("打开失败", str(e))
+
+    def show_detail(self, _e=None):
+        sel = self.tv_issue.selection()
+        if not sel or not self.cur:
+            return
+        vals = self.tv_issue.item(sel[0], "values")
+        self.txt_detail.delete("1.0", "end")
+        self.txt_detail.insert("end", f"【{vals[1]}】{vals[2]}\n\n{vals[3]}\n\n依据：{vals[4]}")
+
+    def log(self, msg, tag=None):
+        self.txt.insert("end", msg + "\n", tag or ())
+        self.txt.see("end")
+
+
+# ══════════════════ 自检 ══════════════════
+def selftest(path, logfile):
+    import datetime
+    import tempfile
+    out = []
+    t0 = datetime.datetime.now()
+
+    def w(m):
+        out.append(str(m))
+
+    cli.log = w
+    ok = True
+    try:
+        st = ocrmod.status()
+        w(f"[1] OCR 引擎：{st}")
+        if not st["available"]:
+            ok = False
+        w(f"[2] pymupdf：{sys.modules.get('pymupdf', None) and 'ok'}")
+        w(f"[3] 待检查目录：{path}")
+        outdir = os.path.join(tempfile.gettempdir(), "_质检自检输出")
+        files = cli.run(path, outdir, {"enabled": True, "dpi": 200, "cert_pages": 2,
+                                       "check_pages": 2, "report_pages": 1})
+        w(f"[4] 生成文件 {len(files)} 个：")
+        for f in files:
+            w("     " + f + ("  ✓" if os.path.exists(f) else "  ✗"))
+            if not os.path.exists(f):
+                ok = False
+        # Word 导出
+        res = cli.LAST_RESULTS
+        if res:
+            p = wordrep.write_project(res[0][0], res[0][1], outdir)
+            w(f"[5] Word 导出：{p} {'✓' if os.path.exists(p) and os.path.getsize(p) > 3000 else '✗'}")
+            if not (os.path.exists(p) and os.path.getsize(p) > 3000):
+                ok = False
+            p2 = wordrep.write_summary(res, outdir)
+            w(f"[6] Word 汇总：{p2} {'✓' if os.path.exists(p2) else '✗'}")
+        # 图形（2D/3D 双模式 + 显示项 + 撞管 + 导出）
+        try:
+            import tkinter as tk
+            from engine.view3d import CanvasView
+            r = tk.Tk()
+            r.geometry("900x640+2000+2000")
+            v = CanvasView(r)
+            v.pack(fill="both", expand=True)
+            r.update()
+            ctx = res[0][0] if res else None
+            sdir = (ctx["files"].get("shp_dir") if ctx else None)
+            if sdir:
+                s = shpio.load(sdir, log=lambda *a: None)
+                v.set_data(s["points"], s["lines"], s["areas"])
+                r.update()
+                v.invalidate()
+                r.update()
+                n3 = len(v.canvas.find_all())
+                v.set_mode("2d")
+                r.update()
+                v.invalidate()
+                r.update()
+                n2 = len(v.canvas.find_all())
+                hits = geommod.clash_detect(s["lines"], s["points"], 0.3)
+                k = {}
+                for h in hits:
+                    k[h["kind"]] = k.get(h["kind"], 0) + 1
+                w(f"[7] 图形：3D {n3} 对象 / 2D {n2} 对象 → "
+                  f"{'✓' if n3 > 0 and n2 > 0 else '✗'}")
+                w(f"     撞管立面分析：交叉 {len(hits)} 处 {k}")
+                if n3 <= 0 or n2 <= 0:
+                    ok = False
+                # 高程方向：同一井位，管底必须画在地面下方
+                try:
+                    lz = min(s["lines"], key=lambda x: min(geommod.zs_of(x) or [0]))
+                    zz = geommod.zs_of(lz, len(geommod.geom_of(lz)))
+                    gg = geommod.geom_of(lz)[0]
+                    ppt = {geommod.gid(p): p for p in s["points"]}
+                    sp = ppt.get(str(lz.get("StGlobalID") or "").upper())
+                    gh = geommod.ground_h(sp)
+                    v.set_mode("3d")
+                    r.update()
+                    yg = v._proj([(gg[0], gg[1], gh)])[0][1]
+                    yb = v._proj([(gg[0], gg[1], zz[0])])[0][1]
+                    w(f"     高程方向：地面 y={yg:.0f} → 管底 y={yb:.0f} "
+                      f"{'✓' if yb > yg else '✗（标高轴反了）'}")
+                    if yb <= yg:
+                        ok = False
+                except Exception:  # noqa: BLE001
+                    w("     高程方向校验跳过：" + traceback.format_exc()[-200:])
+                # 按类别显示
+                try:
+                    tc = v.type_counts()
+                    one = sorted(tc)[0]
+                    v.set_types({one})
+                    r.update()
+                    n1 = len(v.canvas.find_all())
+                    v.set_types(None)
+                    r.update()
+                    n0 = len(v.canvas.find_all())
+                    w(f"[10] 按类别显示：{len(tc)} 类 {sorted(tc)}；只显示 {one} → "
+                      f"{n0} → {n1} 对象 {'✓' if 0 < n1 < n0 else '✗'}")
+                    if not (0 < n1 < n0):
+                        ok = False
+                except Exception:  # noqa: BLE001
+                    w("[10] 按类别显示：\n" + traceback.format_exc())
+                    ok = False
+                # 导出能力
+                tmpd = os.path.join(outdir, "_selftest_export")
+                os.makedirs(tmpd, exist_ok=True)
+                from engine import viewexport
+                dxf = viewexport.export_dxf(s["lines"], s["points"], hits,
+                                            os.path.join(tmpd, "t.dxf"))
+                ph = viewexport.build_clash_html(s["lines"], s["points"], hits,
+                                                os.path.join(tmpd, "c.html"))
+                good = os.path.getsize(dxf) > 2000 and os.path.getsize(ph) > 1500
+                w(f"[8] 导出：DXF {os.path.getsize(dxf)} B / 撞管报告 "
+                  f"{os.path.getsize(ph)} B {'✓' if good else '✗'}")
+                if not good:
+                    ok = False
+                # 纵断面：整条管线追踪 + 拉框多选 + 导出
+                from engine import geom as gmod
+                from engine import profile as pmod
+                pmap = {gmod.gid(p): p for p in s["points"] if gmod.gid(p)}
+                best = None
+                for l0 in s["lines"]:
+                    r0 = gmod.smart_trace(s["lines"], l0)
+                    L0 = sum(gmod.line_len(x) for x, _r in r0["track"])
+                    if best is None or L0 > best[0]:
+                        best = (L0, r0)
+                L0, path0 = best
+                trk = path0["track"]
+                top = pmod.ProfileWin(r, [path0], s["lines"], pmap, 9,
+                                      others=s["lines"],
+                                      title_hint=f"整条管线 {len(trk)} 段")
+                r.update()
+                top.redraw()
+                r.update()
+                n_pl = top.item_count()
+                n_cross = len(getattr(top, "_ctx", {}).get("cross") or [])
+                n_br = len(path0.get("branches") or [])
+                # 导出 SVG（屏蔽对话框）
+                svg = os.path.join(outdir, "_selftest_profile.svg")
+                pmod.filedialog.asksaveasfilename = lambda **kw: svg
+                pmod.messagebox.showinfo = lambda *a, **k: None
+                pmod.messagebox.showerror = lambda *a, **k: None
+                top.export_svg()
+                top.destroy()
+                # 拉框 30 段 → 每类只出一条路径，且全部纳入
+                sel = s["lines"][:30]
+                paths = gmod.chain_selection(sel, tol=gmod.JUNC_TOL)
+                top2 = pmod.ProfileWin(r, paths, sel, pmap, 9, others=s["lines"])
+                r.update()
+                top2.redraw()
+                r.update()
+                n_first = top2.item_count()
+                cover = sum(len(p["track"]) for p in paths) + \
+                    sum(len(p.get("branches") or []) for p in paths)
+                top2.destroy()
+                good9 = (n_pl > 30 and os.path.exists(svg)
+                         and os.path.getsize(svg) > 3000
+                         and len(paths) <= len({gmod.ptype(x) for x in sel})
+                         and cover == len(sel))
+                w(f"[9] 纵断面：整条管线 {len(trk)} 段 / {L0:.1f} m（支管 {n_br} 处）"
+                  f" → {n_pl} 图元，交叉 {n_cross} 处；框选 30 段 → {len(paths)} 条路径"
+                  f"（覆盖 {cover}/30，首页 {n_first} 图元）；"
+                  f"SVG {os.path.getsize(svg) if os.path.exists(svg) else 0} B "
+                  f"{'✓' if good9 else '✗'}")
+                if not good9:
+                    ok = False
+            r.destroy()
+        except Exception:  # noqa: BLE001
+            w("[7] 图形视图：\n" + traceback.format_exc())
+            ok = False
+    except Exception:  # noqa: BLE001
+        w(traceback.format_exc())
+        ok = False
+    w(f"[结果] {'PASS' if ok else 'FAIL'}  用时 {(datetime.datetime.now() - t0).total_seconds():.1f}s")
+    with open(logfile, "w", encoding="utf-8") as f:
+        f.write("\n".join(out))
+    return 0 if ok else 1
+
+
+def main():
+    if "--selftest" in sys.argv:
+        i = sys.argv.index("--selftest")
+        p = sys.argv[i + 1] if len(sys.argv) > i + 1 else "."
+        lf = sys.argv[i + 2] if len(sys.argv) > i + 2 else os.path.join(BASE, "selftest.log")
+        sys.exit(selftest(p, lf))
+    # 高 DPI：按监视器感知，避免三维视图拖影
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:  # noqa: BLE001
+        try:
+            import ctypes
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:  # noqa: BLE001
+            pass
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,857 @@
+# -*- coding: utf-8 -*-
+"""统一管线视图：2D 平面 / 3D 立体，同一套投影内核，可一键切换。
+
+── 为什么能同时做到「功能不减」和「不卡不残影」────────────────────────
+① 渲染数据一次成型：加载时把 SHP 字典打平成段数组（坐标/颜色/GID），
+   每帧只做「投影 + 画线」，不再访问属性字典。
+② 2D/3D 同一投影公式：2D 即俯仰角 90° 的特例（高程项系数自动为 0），
+   不存在两套渲染路径，切模式不会丢功能。
+③ 拖拽限流 60fps：实测一帧只要 8ms，若按满速重绘（125~205fps）反而
+   与显示器刷新不同步，观感上就是「残影/发虚」。这里按 15ms 节流，
+   每帧完整提交一次，画面稳定。
+④ 拖拽期低配渲染：只画管线（1px、不排序、不带点与文字），松手补全。
+⑤ 重绘请求走 after_idle 合并：一次鼠标移动里的多个事件只画一帧。
+⑥ Per-Monitor DPI 感知（由上层设置），避免逻辑像素换算造成的拖影。
+── 操作习惯（对齐 AutoCAD / SketchUp）──────────────────────────────
+   左键拖动      2D=平移   3D=旋转
+   右键/中键拖动  平移（两种模式都有）
+   Shift+左键    平移
+   滚轮          以光标为锚点缩放
+   双击 / F      缩放到全图
+   R            视角复位
+   单击要素      回调完整属性
+"""
+import math
+import time
+import tkinter as tk
+
+from . import geom
+
+BG = "#ffffff"
+GRID = "#e8edf3"
+WELL_FILL = "#dde7f2"
+WELL_EDGE = "#8fa4bf"
+
+THROTTLE = 0.015          # 拖拽重绘最小间隔（秒）→ 约 60fps
+PICK_TOL = 13.0           # 拾取容差（像素）
+
+
+class CanvasView(tk.Frame):
+    def __init__(self, master, on_status=None, on_pick=None, on_box=None,
+                 on_box_mode=None, **kw):
+        super().__init__(master, **kw)
+        self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0, bd=0, takefocus=1)
+        self.canvas.pack(fill="both", expand=True)
+
+        self.on_status = on_status
+        self.on_pick = on_pick
+        self.on_box = on_box
+        self.on_box_mode = on_box_mode
+
+        # 原始数据
+        self.points = []
+        self.lines = []
+        self.areas = []
+        self.marks = []              # [(east, north, z, text, color)]
+
+        # 渲染缓存
+        self._seg_xyz = []           # 扁平 [(e,n,z)]，段 i = 2i / 2i+1
+        self._seg_meta = []          # [(color, gid, is_sel)]
+        self._pt_xyz = []            # 管线点三维坐标（地面）
+        self._pt_meta = []           # [(color, solid, gid)]
+        self._pt_label = []          # 主标签
+        self._pt_sub = []            # 次标签（井底/地面高程）
+        self._well_a = []            # 井室立线：[(e,n,ztop,zbottom,color)]
+        self._area_xyz = []          # [(e,n,z,ring_id)]
+        self._area_n = []
+        self._nseg = 0
+
+        # 视图
+        self.mode = "3d"
+        self.yaw = math.radians(-30.0)
+        self.pitch = math.radians(32.0)
+        self.scale = 1.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.exag = 8.0
+        self.cx = self.cy = self.cz = 0.0
+
+        # 显示选项（默认值对齐原工具：点号 + 管径 开，高程 关）
+        self.font_size = 8
+        self.show_points = True
+        self.show_name = True
+        self.show_dia = True
+        self.show_bottom = False
+        self.show_ground = False
+        self.show_grid = True
+        self.show_wells = True
+        self.show_marks = True
+
+        # 按类别显示：None=全部；否则只显示集合内的类别（如 {"YS","WS"}）
+        self.visible_types = None
+        self._seg_keep = []           # 与 _seg_meta 对齐的可见标志
+        self._pt_keep = []            # 与 _pt_meta 对齐
+        # 标注防重叠：屏幕最小间距（像素）；label_all=True 时不抽稀，强制全画
+        self.label_gap = 30
+        self.label_all = False
+
+        # 交互状态
+        self._drag = None
+        self._pending = None
+        self._lq = False
+        self._last_draw = 0.0
+        self._sel = None
+        self._sel_pt = None
+        self._hover_xy = None
+        self.box_mode = False
+        self._box_start = None
+        self._box_id = None
+
+        cv = self.canvas
+        cv.bind("<ButtonPress-1>", lambda e: self._press(e, "left"))
+        cv.bind("<Shift-ButtonPress-1>", lambda e: self._press(e, "pan"))
+        cv.bind("<Control-ButtonPress-1>", lambda e: self._press(e, "box"))
+        cv.bind("<ButtonPress-2>", lambda e: self._press(e, "pan"))
+        cv.bind("<ButtonPress-3>", lambda e: self._press(e, "pan"))
+        cv.bind("<B1-Motion>", self._motion)
+        cv.bind("<B2-Motion>", self._motion)
+        cv.bind("<B3-Motion>", self._motion)
+        cv.bind("<ButtonRelease-1>", self._release)
+        cv.bind("<ButtonRelease-2>", self._release)
+        cv.bind("<ButtonRelease-3>", self._release)
+        cv.bind("<MouseWheel>", self._wheel)
+        cv.bind("<Double-Button-1>", lambda e: self.fit())
+        cv.bind("<Configure>", lambda e: self.invalidate())
+        cv.bind("<KeyPress-f>", lambda e: self.fit())
+        cv.bind("<KeyPress-r>", lambda e: self.reset_view())
+        cv.bind("<Escape>", self._cancel_box)
+        cv.bind("<Motion>", self._hover)
+        cv.bind("<Leave>", self._leave)
+
+    # ══════════════════ 数据 ══════════════════
+    def set_data(self, points, lines, areas=None):
+        self.points = [p for p in (points or []) if p.get("_east") is not None]
+        self.lines = [l for l in (lines or []) if len(geom.geom_of(l)) >= 2]
+        self.areas = list(areas or [])
+        self._prep()
+
+    def _prep(self):
+        """打平成渲染数组（只做一次）。"""
+        seg_xyz, seg_meta = [], []
+        for ln in self.lines:
+            g = geom.geom_of(ln)
+            zs = geom.zs_of(ln, len(g))
+            col = geom.color_of(ln)
+            gid = geom.gid(ln)
+            for i in range(len(g) - 1):
+                z0, z1 = zs[i], zs[i + 1]
+                seg_xyz.append((g[i][0], g[i][1], z0 if z0 is not None else 0.0))
+                seg_xyz.append((g[i + 1][0], g[i + 1][1], z1 if z1 is not None else 0.0))
+                seg_meta.append((col, gid, ln))
+        self._seg_xyz = seg_xyz
+        self._seg_meta = seg_meta
+        self._nseg = len(seg_meta)
+
+        pt_xyz, pt_meta, pt_lab, pt_sub, wells = [], [], [], [], []
+        for p in self.points:
+            e, n = p["_east"], p["_north"]
+            gh = geom.ground_h(p)
+            bh = geom.bottom_h(p)
+            z = gh if gh is not None else (p.get("_z") or 0.0)
+            pt_xyz.append((e, n, z))
+            solid = str(p.get("PtSource") or "1").strip() == "1"
+            pt_meta.append((geom.color_of(p), solid, geom.gid(p), p))
+            nm = geom.name_of(p) if self.show_name else ""
+            pt_lab.append(nm)
+            sub = ""
+            if self.show_bottom and bh is not None:
+                sub = f"{bh:.2f}"
+            elif self.show_ground and gh is not None:
+                sub = f"{gh:.2f}"
+            pt_sub.append(sub)
+            if self.show_wells and gh is not None and bh is not None and abs(gh - bh) > 0.05:
+                wells.append((e, n, gh, bh, geom.color_of(p)))
+        self._pt_xyz = pt_xyz
+        self._pt_meta = pt_meta
+        self._pt_label = pt_lab
+        self._pt_sub = pt_sub
+        self._well_a = wells
+
+        area_xyz, area_n = [], []
+        for a in self.areas:
+            ring = a.get("_ring") or []
+            if len(ring) < 3:
+                continue
+            z = geom.num(a.get("TopH"))
+            base_z = geom.num(a.get("BottomH"))
+            zz = z if z is not None else (base_z if base_z is not None else None)
+            for xy in ring:
+                area_xyz.append((xy[0], xy[1], zz if zz is not None else 0.0))
+            area_n.append(len(ring))
+        self._area_xyz = area_xyz
+        self._area_n = area_n
+
+        self._rebuild_keep()
+
+        xs = [p["_east"] for p in self.points] or [0.0]
+        ys = [p["_north"] for p in self.points] or [0.0]
+        zs = [p[2] for p in pt_xyz] or [0.0]
+        self.cx = (min(xs) + max(xs)) / 2
+        self.cy = (min(ys) + max(ys)) / 2
+        self.cz = (min(zs) + max(zs)) / 2
+        self._bbox = (min(xs), min(ys), max(xs), max(ys))
+        self._zmin = min(zs)
+        # 地面网格高度取「地面高程中位数」而不是最低点：取最低点会让绝大多数管线
+        # 落在网格平面之上，看着像整片管线悬在空中。
+        self._zgrid = sorted(zs)[len(zs) // 2] if zs else 0.0
+        self.fit()
+
+    # ══════════════════ 类别过滤 ══════════════════
+    def set_types(self, types):
+        """types: None=全部显示；set/list=只显示这些类别（如 {"YS","WS"}）。"""
+        self.visible_types = None if types is None else {str(t) for t in types}
+        self._rebuild_keep()
+        self.fit()
+
+    def _rebuild_keep(self):
+        vt = self.visible_types
+        if vt is None:
+            self._seg_keep = [True] * len(self._seg_meta)
+            self._pt_keep = [True] * len(self._pt_meta)
+        else:
+            self._seg_keep = [geom.ptype(m[2]) in vt for m in self._seg_meta]
+            self._pt_keep = [geom.ptype(m[3]) in vt for m in self._pt_meta]
+
+    def type_counts(self):
+        """→ {类别: (段数, 长度, 点数)}，供界面生成类别勾选条。"""
+        out = {}
+        for m, L in zip(self._seg_meta, (geom.line_len(m[2]) for m in self._seg_meta)):
+            t = geom.ptype(m[2]) or "?"
+            c = out.setdefault(t, [0, 0.0, 0])
+            c[0] += 1
+            c[1] += L
+        for m in self._pt_meta:
+            t = geom.ptype(m[3]) or "?"
+            c = out.setdefault(t, [0, 0.0, 0])
+            c[2] += 1
+        return {k: tuple(v) for k, v in out.items()}
+
+    def refresh_labels(self):
+        """显示选项变化时只重建标签，不动几何。"""
+        pt_lab, pt_sub, wells = [], [], []
+        for p, xyz in zip(self.points, self._pt_xyz):
+            gh = geom.ground_h(p)
+            bh = geom.bottom_h(p)
+            pt_lab.append(geom.name_of(p) if self.show_name else "")
+            sub = ""
+            if self.show_bottom and bh is not None:
+                sub = f"{bh:.2f}"
+            elif self.show_ground and gh is not None:
+                sub = f"{gh:.2f}"
+            pt_sub.append(sub)
+            if self.show_wells and gh is not None and bh is not None and abs(gh - bh) > 0.05:
+                wells.append((xyz[0], xyz[1], gh, bh, geom.color_of(p)))
+        self._pt_label = pt_lab
+        self._pt_sub = pt_sub
+        self._well_a = wells
+        self.invalidate()
+
+    def set_marks(self, marks):
+        self.marks = list(marks or [])
+        self.invalidate()
+
+    def select(self, gid_or_pt=None, kind="line"):
+        if kind == "line":
+            self._sel = gid_or_pt
+            self._sel_pt = None
+        else:
+            self._sel_pt = gid_or_pt
+            self._sel = None
+        self.invalidate()
+
+    def set_mode(self, mode):
+        mode = "2d" if str(mode).lower().startswith("2") else "3d"
+        if mode == self.mode:
+            return
+        self.mode = mode
+        if mode == "2d":
+            self.yaw = 0.0
+        else:
+            self.yaw = math.radians(-30.0)
+            self.pitch = math.radians(32.0)
+        self.fit()
+
+    def reset_view(self):
+        self.yaw = 0.0 if self.mode == "2d" else math.radians(-30.0)
+        self.pitch = math.radians(90.0) if self.mode == "2d" else math.radians(32.0)
+        self.exag = 8.0
+        self.fit()
+
+    # ══════════════════ 投影 ══════════════════
+    def _proj(self, pts):
+        """[(e,n,z)] → [(sx, sy, depth)]。2D 走无高程的快速分支。"""
+        w = self.canvas.winfo_width()
+        h = self.canvas.winfo_height()
+        if w < 2 or h < 2:
+            return [(0.0, 0.0, 0.0)] * len(pts)
+        s = self.scale
+        hw = w / 2 + self.pan_x
+        hh = h / 2 + self.pan_y
+        cx, cy, cz = self.cx, self.cy, self.cz
+        ca, sa = math.cos(self.yaw), math.sin(self.yaw)
+        if self.mode == "2d":
+            out = []
+            ap = out.append
+            for e, n, _z in pts:
+                de = e - cx
+                dn = n - cy
+                ap((hw + (de * ca - dn * sa) * s, hh - (de * sa + dn * ca) * s, 0.0))
+            return out
+        cp, sp = math.cos(self.pitch), math.sin(self.pitch)
+        ex = self.exag
+        out = []
+        ap = out.append
+        for e, n, z in pts:
+            de = e - cx
+            dn = n - cy
+            uz = (z - cz) * ex
+            ue = de * ca - dn * sa
+            un = de * sa + dn * ca
+            # 高程项必须与北向项同号相加：屏幕 y 向下为正，标高越高 y 越小（画得越上）。
+            # 早期写成 (un*sp - uz*cp) 会让标高轴整体翻转——埋深最大的倒虹管反被画到
+            # 最高处，看起来「过河管悬在空中」。此处不可再改回减号。
+            ap((hw + ue * s, hh - (un * sp + uz * cp) * s, un * cp - uz * sp))
+        return out
+
+    def _visible_bbox(self):
+        """当前可见类别（考虑过滤后的段与点）的平面包围盒。"""
+        keep, keep_p = self._seg_keep, self._pt_keep
+        xs, ys = [], []
+        if keep and any(keep):
+            for i, ok in enumerate(keep):
+                if ok:
+                    a, b = self._seg_xyz[2 * i], self._seg_xyz[2 * i + 1]
+                    xs += [a[0], b[0]]
+                    ys += [a[1], b[1]]
+        elif keep_p and any(keep_p):
+            for ok, p in zip(keep_p, self._pt_xyz):
+                if ok:
+                    xs.append(p[0])
+                    ys.append(p[1])
+        if not xs:
+            return self._bbox
+        return (min(xs), min(ys), max(xs), max(ys))
+
+    def fit(self):
+        if not self._nseg and not self._pt_xyz and not self._area_xyz:
+            self.invalidate()
+            return
+        w = max(self.canvas.winfo_width(), 100)
+        h = max(self.canvas.winfo_height(), 100)
+        if self.mode == "2d":
+            x0, y0, x1, y1 = self._visible_bbox()
+            ca, sa = math.cos(self.yaw), math.sin(self.yaw)
+            corners = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
+            us = [((x - self.cx) * ca - (y - self.cy) * sa) for x, y in corners]
+            vs = [((x - self.cx) * sa + (y - self.cy) * ca) for x, y in corners]
+            bw = max(max(us) - min(us), 1e-6)
+            bh = max(max(vs) - min(vs), 1e-6)
+            self.scale = max(1e-4, min((w - 48) / bw, (h - 48) / bh))
+            self.pan_x = -((min(us) + max(us)) / 2) * self.scale
+            self.pan_y = ((min(vs) + max(vs)) / 2) * self.scale
+            self.invalidate()
+            return
+        keep = self._seg_keep
+        if keep and any(keep):
+            pts = [p for i, ok in enumerate(keep) if ok
+                   for p in (self._seg_xyz[2 * i], self._seg_xyz[2 * i + 1])]
+        else:
+            pts = list(self._seg_xyz) or list(self._pt_xyz)
+        # 地面点也纳入取景范围：管线埋深 10 m、竖向夸张 8 倍时，地面点会远超管底，
+        # 只按管线取景会把地面点挤出画布，看着像「管线悬空、地面不见了」。
+        if self.show_points and self._pt_xyz:
+            keep_p = self._pt_keep
+            pts = pts + [p for i, p in enumerate(self._pt_xyz)
+                         if not keep_p or keep_p[i]]
+        if not pts:
+            self.invalidate()
+            return
+        # 投影对 scale 线性、对 pan 平移，故先在 scale=1/pan=0 下量取包围盒再回代
+        self.scale = 1.0
+        self.pan_x = self.pan_y = 0.0
+        proj = self._proj(pts)
+        xs = [p[0] for p in proj]
+        ys = [p[1] for p in proj]
+        bw = max(max(xs) - min(xs), 1e-6)
+        bh = max(max(ys) - min(ys), 1e-6)
+        k = min((w - 48) / bw, (h - 48) / bh)
+        self.scale = max(1e-4, k)
+        mx = (min(xs) + max(xs)) / 2
+        my = (min(ys) + max(ys)) / 2
+        self.pan_x = (w / 2 - mx) * k
+        self.pan_y = (h / 2 - my) * k
+        self.invalidate()
+
+    # ══════════════════ 重绘 ══════════════════
+    def invalidate(self, low_quality=None):
+        if low_quality is not None:
+            self._lq = low_quality
+        if self._pending is None:
+            self._pending = self.canvas.after_idle(self._draw)
+
+    def _draw(self):
+        self._pending = None
+        # 拖拽期按 15ms 节流：宁可行数少一帧，也不要高帧率造成的重影
+        if self._lq:
+            dt = time.perf_counter() - self._last_draw
+            if dt < THROTTLE:
+                self._pending = self.canvas.after(
+                    max(1, int((THROTTLE - dt) * 1000)), self._draw)
+                return
+        self._last_draw = time.perf_counter()
+
+        cv = self.canvas
+        cv.delete("all")
+        w = cv.winfo_width()
+        h = cv.winfo_height()
+        if w < 20 or h < 20:
+            return
+        lq = self._lq
+        s = self.scale
+        fs = self.font_size
+
+        if not lq and self.show_grid:
+            self._draw_grid(w, h)
+        if not lq and self.show_wells and self._area_xyz:
+            self._draw_areas()
+
+        # ① 管线
+        proj = self._proj(self._seg_xyz)
+        lw = max(1, min(6, int(s * 0.3)))
+        if lq:
+            lw = 1
+        keep = self._seg_keep
+        segs = []
+        for i, (col, gid, _ln) in enumerate(self._seg_meta):
+            if keep and not keep[i]:
+                continue
+            x1, y1, d1 = proj[2 * i]
+            x2, y2, d2 = proj[2 * i + 1]
+            if (x1 < -60 and x2 < -60) or (x1 > w + 60 and x2 > w + 60):
+                continue
+            if (y1 < -60 and y2 < -60) or (y1 > h + 60 and y2 > h + 60):
+                continue
+            segs.append((x1, y1, x2, y2, col, lw, (d1 + d2) * 0.5, gid))
+        if self.mode == "3d" and not lq:
+            segs.sort(key=lambda t: -t[6])
+        for x1, y1, x2, y2, col, wid, _d, _g in segs:
+            cv.create_line(x1, y1, x2, y2, fill=col, width=wid,
+                           capstyle="round" if not lq else "butt")
+
+        # ② 管径标注（沿管线中点）
+        if self.show_dia and not lq:
+            self._draw_dia_labels(fs)
+
+        # ③ 管线点 + 井室立线
+        if self.show_points and not lq:
+            r = max(2.0, min(8.0, s * 0.25))
+            pproj = self._proj(self._pt_xyz)
+            keep_p = self._pt_keep
+            used = _Slots(self.label_gap)      # 标签防重叠（缩到再小也保证有标注）
+            for i, ((col, solid, gid, _p), (x, y, _d), lab, sub) in enumerate(zip(
+                    self._pt_meta, pproj, self._pt_label, self._pt_sub)):
+                if keep_p and not keep_p[i]:
+                    continue
+                if x < -20 or y < -20 or x > w + 20 or y > h + 20:
+                    continue
+                cv.create_oval(x - r, y - r, x + r, y + r,
+                               fill=col if solid else "", outline=col,
+                               width=1.0 if solid else 1.6)
+                if not (lab or sub):
+                    continue
+                if not self.label_all and not used.take(x, y - r - 4):
+                    continue
+                if lab:
+                    cv.create_text(x, y - r - 4, text=lab, fill="#333",
+                                   font=("Microsoft YaHei UI", fs))
+                if sub:
+                    cv.create_text(x, y + r + 4, text=sub, fill="#666",
+                                   anchor="n", font=("Microsoft YaHei UI", max(6, fs - 1)))
+            if self.mode == "3d" and self.show_wells and self._well_a:
+                wp = self._proj([(a[0], a[1], a[2]) for a in self._well_a]
+                                + [(a[0], a[1], a[3]) for a in self._well_a])
+                n = len(self._well_a)
+                for i, a in enumerate(self._well_a):
+                    x1, y1, _ = wp[i]
+                    x2, y2, _ = wp[n + i]
+                    cv.create_line(x1, y1, x2, y2, fill=a[4], width=1, dash=(2, 2))
+
+        # ④ 选中高亮
+        if not lq and (self._sel or self._sel_pt):
+            self._draw_sel(w, h, r=6)
+
+        # ⑤ 风险点标记
+        if self.marks and self.show_marks and not lq:
+            self._draw_marks()
+
+        self._hint(w, h)
+
+    def _draw_grid(self, w, h):
+        if not self._nseg and not self._pt_xyz:
+            return
+        x0, y0, x1, y1 = self._bbox
+        z = self._zgrid
+        n = 8
+        pts = []
+        for k in range(n + 1):
+            ax = x0 + (x1 - x0) * k / n
+            ay = y0 + (y1 - y0) * k / n
+            pts.append((ax, y0, z))
+            pts.append((ax, y1, z))
+            pts.append((x0, ay, z))
+            pts.append((x1, ay, z))
+        proj = self._proj(pts)
+        cv = self.canvas
+        for i in range(0, len(proj), 2):
+            a, b = proj[i], proj[i + 1]
+            # 虚线画网格：Canvas 没有 Z 缓冲，实线网格铺满画面会把管线「压」在
+            # 网格之下，产生「管线浮在地面上」的错觉；虚线弱化这层干扰。
+            cv.create_line(a[0], a[1], b[0], b[1], fill=GRID, width=1, dash=(2, 4))
+
+    def _draw_areas(self):
+        proj = self._proj(self._area_xyz)
+        cv = self.canvas
+        k = 0
+        for cnt in self._area_n:
+            ring = [c for p in proj[k:k + cnt] for c in (p[0], p[1])]
+            k += cnt
+            if len(ring) >= 6:
+                cv.create_polygon(*ring, fill=WELL_FILL, outline=WELL_EDGE, width=1)
+
+    def _draw_dia_labels(self, fs):
+        """每段管线在起点处标一次管径（同原工具「管径」显示项）。"""
+        cv = self.canvas
+        keep = self._seg_keep
+        used = _Slots(max(18, self.label_gap - 8))
+        last = None
+        for i, (col, gid, ln) in enumerate(self._seg_meta):
+            if gid == last:
+                continue
+            last = gid
+            if keep and not keep[i]:
+                continue
+            d = geom.dia(ln)
+            if not d:
+                continue
+            a = self._proj([self._seg_xyz[2 * i]])[0]
+            if not self.label_all and not used.take(a[0], a[1] - 6):
+                continue
+            cv.create_text(a[0], a[1] - 6, text=f"{d:g}", fill=col,
+                           font=("Microsoft YaHei UI", max(6, fs - 1)))
+
+    def _draw_sel(self, w, h, r=6):
+        cv = self.canvas
+        if self._sel:
+            keep = self._seg_keep
+            idx = [i for i, m in enumerate(self._seg_meta)
+                   if m[1] == self._sel and (not keep or keep[i])]
+            if idx:
+                pts = []
+                for i in idx:
+                    pts.append(self._seg_xyz[2 * i])
+                    pts.append(self._seg_xyz[2 * i + 1])
+                proj = self._proj(pts)
+                flat = [c for p in proj for c in p[:2]]
+                if len(flat) >= 4:
+                    cv.create_line(*flat, fill="#f39c12", width=5)
+        if self._sel_pt:
+            for i, ((_c, _s, gid, _p), xyz) in enumerate(zip(self._pt_meta, self._pt_xyz)):
+                if gid == self._sel_pt and (not self._pt_keep or self._pt_keep[i]):
+                    p = self._proj([xyz])[0]
+                    cv.create_oval(p[0] - 14, p[1] - 14, p[0] + 14, p[1] + 14,
+                                   outline="#16a085", width=3)
+                    break
+
+    def _draw_marks(self):
+        cv = self.canvas
+        proj = self._proj([(m[0], m[1], m[2]) for m in self.marks])
+        for m, (x, y, _d) in zip(self.marks, proj):
+            col = m[4] if len(m) > 4 and m[4] else "#c0392b"
+            cv.create_oval(x - 10, y - 10, x + 10, y + 10, outline=col, width=2)
+            cv.create_line(x - 14, y, x + 14, y, fill=col)
+            cv.create_line(x, y - 14, x, y + 14, fill=col)
+            if len(m) > 3 and m[3]:
+                cv.create_text(x + 13, y - 11, text=m[3], anchor="w", fill=col,
+                               font=("Microsoft YaHei UI", 8))
+
+    def _hint(self, w, h):
+        if self.box_mode:
+            txt = "拉框选线中：按住左键拖出矩形 · Esc 退出（退出后才能平移）"
+        else:
+            txt = ("左键旋转 · 右键/中键平移 · 滚轮缩放 · 双击/F 全图 · R 复位 · Ctrl+左键拉框选线"
+                   if self.mode == "3d" else
+                   "左键平移 · 滚轮缩放 · 双击/F 全图 · Ctrl+左键拉框选线")
+        if self._lq:
+            txt = "移动中…"
+        self.canvas.create_text(10, h - 12, text=txt, anchor="w", fill="#9aa4b2",
+                                font=("Microsoft YaHei UI", 8))
+
+    # ══════════════════ 交互 ══════════════════
+    def _press(self, e, kind):
+        self.canvas.focus_set()
+        if kind == "box" or self.box_mode:
+            self._box_start = (e.x, e.y)
+            self.canvas.config(cursor="crosshair")
+            return
+        if kind == "left":
+            mode = "orbit" if self.mode == "3d" else "pan"
+        else:
+            mode = "pan"
+        self._drag = (mode, e.x, e.y)
+        self._lq = True
+
+    def _motion(self, e):
+        if self._box_start:
+            if self._box_id:
+                self.canvas.delete(self._box_id)
+            self._box_id = self.canvas.create_rectangle(
+                self._box_start[0], self._box_start[1], e.x, e.y,
+                outline="#1f5fa8", width=2, dash=(5, 3))
+            return
+        if not self._drag:
+            return
+        mode, px, py = self._drag
+        dx, dy = e.x - px, e.y - py
+        self._drag = (mode, e.x, e.y)
+        if mode == "orbit":
+            self.yaw += dx * 0.007
+            self.pitch += dy * 0.007
+            lim = math.radians(89.0)
+            self.pitch = max(-lim, min(lim, self.pitch))
+        else:
+            self.pan_x += dx
+            self.pan_y += dy
+        self.invalidate(low_quality=True)
+
+    def _release(self, e):
+        if self._box_start:
+            x0, y0 = self._box_start
+            self._box_start = None
+            self.canvas.config(cursor="")
+            if self._box_id:
+                self.canvas.delete(self._box_id)
+                self._box_id = None
+            if abs(e.x - x0) >= 5 and abs(e.y - y0) >= 5 and self.on_box:
+                self.on_box(x0, y0, e.x, e.y)
+                if self.box_mode:      # 拉完一次即退出，避免占着左键不能平移
+                    self.set_box_mode(False, quiet=True)
+            return
+        if not self._drag:
+            return
+        moved = abs(e.x - self._drag[1]) + abs(e.y - self._drag[2]) > 3
+        self._drag = None
+        self._lq = False
+        if not moved:
+            self._pick(e.x, e.y)
+        self.invalidate(low_quality=False)
+
+    def _wheel(self, e):
+        step = 1.15 if e.delta > 0 else 1 / 1.15
+        w = self.canvas.winfo_width() / 2
+        h = self.canvas.winfo_height() / 2
+        wx = (e.x - w - self.pan_x) / self.scale
+        wy = (e.y - h - self.pan_y) / self.scale
+        self.scale = max(1e-6, min(1e5, self.scale * step))
+        self.pan_x = e.x - w - wx * self.scale
+        self.pan_y = e.y - h - wy * self.scale
+        self.invalidate(low_quality=True)
+
+    def _pick(self, mx, my):
+        best, bestd = None, PICK_TOL
+        if self.show_points and self._pt_xyz:
+            keep_p = self._pt_keep
+            for i, ((col, solid, gid, p), (x, y, _d)) in enumerate(
+                    zip(self._pt_meta, self._proj(self._pt_xyz))):
+                if keep_p and not keep_p[i]:
+                    continue
+                d = math.hypot(x - mx, y - my)
+                if d < bestd:
+                    best, bestd = ("point", p, gid), d
+        if best is None and self._nseg:
+            proj = self._proj(self._seg_xyz)
+            keep = self._seg_keep
+            for i, (_c, gid, ln) in enumerate(self._seg_meta):
+                if keep and not keep[i]:
+                    continue
+                a = proj[2 * i]
+                b = proj[2 * i + 1]
+                d = _seg_dist((mx, my), a, b)
+                if d < bestd:
+                    best, bestd = ("line", ln, gid), d
+        if best is None:
+            self._sel = self._sel_pt = None
+            if self.on_pick:
+                self.on_pick(None, None)
+            self.invalidate()
+            return
+        kind, obj, gid = best
+        if kind == "point":
+            self._sel_pt, self._sel = gid, None
+        else:
+            self._sel, self._sel_pt = gid, None
+        if self.on_pick:
+            self.on_pick(kind, obj)
+        self.invalidate()
+
+    def _hover(self, e):
+        if self._drag or not self.on_status:
+            return
+        self._hover_xy = (e.x, e.y)
+        if self.mode == "2d":
+            w = self.canvas.winfo_width() / 2
+            h = self.canvas.winfo_height() / 2
+            ux = (e.x - w - self.pan_x) / self.scale
+            uy = (e.y - h - self.pan_y) / self.scale
+            ca, sa = math.cos(self.yaw), math.sin(self.yaw)
+            e_ = self.cx + ux * ca + uy * sa
+            n_ = self.cy - ux * sa + uy * ca
+            self.on_status(f"东 {e_:.3f}  北 {n_:.3f}")
+        else:
+            self.on_status(f"屏幕 ({e.x}, {e.y})")
+
+    def _leave(self, _e=None):
+        self._hover_xy = None
+
+    def _cancel_box(self, _e=None):
+        """Esc：取消正在拉的框；若拉框模式还开着，一并退出（否则平移失效）。"""
+        if self._box_id:
+            self.canvas.delete(self._box_id)
+            self._box_id = None
+        was = self._box_start is not None or self.box_mode
+        self._box_start = None
+        if self.box_mode:
+            self.set_box_mode(False, quiet=True)
+        else:
+            self.canvas.config(cursor="")
+        if was and self.on_status:
+            self.on_status("已退出拉框选线，可正常平移/旋转")
+
+    def set_box_mode(self, on, quiet=False):
+        """开/关拉框选线；关闭时恢复光标与平移。"""
+        self.box_mode = bool(on)
+        self._box_start = None
+        if self._box_id:
+            self.canvas.delete(self._box_id)
+            self._box_id = None
+        self.canvas.config(cursor="crosshair" if self.box_mode else "")
+        if self.on_box_mode:
+            self.on_box_mode(self.box_mode)
+        if not quiet and self.on_status:
+            self.on_status("拉框选线已开启：按住左键拖出矩形（Esc 退出）"
+                           if self.box_mode else "已退出拉框选线")
+        return self.box_mode
+
+    # ══════════════════ 屏幕 ↔ 世界（2D） ══════════════════
+    def to_world(self, sx, sy):
+        w = self.canvas.winfo_width() / 2
+        h = self.canvas.winfo_height() / 2
+        ux = (sx - w - self.pan_x) / self.scale
+        uy = (sy - h - self.pan_y) / self.scale
+        ca, sa = math.cos(self.yaw), math.sin(self.yaw)
+        return (self.cx + ux * ca + uy * sa, self.cy - ux * sa + uy * ca)
+
+    def visible_lines(self):
+        """当前类别过滤下可见的管线段。"""
+        if self.visible_types is None:
+            return list(self.lines)
+        return [ln for ln in self.lines if geom.ptype(ln) in self.visible_types]
+
+    def lines_in_box(self, x0, y0, x1, y1):
+        """2D 拉框 → 命中管线段（顶点在框内，或有线段穿过框边）。"""
+        a = self.to_world(min(x0, x1), min(y0, y1))
+        b = self.to_world(max(x0, x1), max(y0, y1))
+        e0, e1 = min(a[0], b[0]), max(a[0], b[0])
+        n0, n1 = min(a[1], b[1]), max(a[1], b[1])
+
+        def inside(p):
+            return e0 <= p[0] <= e1 and n0 <= p[1] <= n1
+
+        def cross_seg(p, q, r, s):
+            d = (q[0] - p[0]) * (s[1] - r[1]) - (q[1] - p[1]) * (s[0] - r[0])
+            if abs(d) < 1e-12:
+                return False
+            t = ((r[0] - p[0]) * (s[1] - r[1]) - (r[1] - p[1]) * (s[0] - r[0])) / d
+            u = ((r[0] - p[0]) * (q[1] - p[1]) - (r[1] - p[1]) * (q[0] - p[0])) / d
+            return 0 <= t <= 1 and 0 <= u <= 1
+
+        corners = [(e0, n0), (e1, n0), (e1, n1), (e0, n1)]
+        out = []
+        for ln in self.visible_lines():
+            g = geom.geom_of(ln)
+            if any(inside(p) for p in g):
+                out.append(ln)
+                continue
+            hit = False
+            for k in range(len(g) - 1):
+                for m in range(4):
+                    if cross_seg(g[k], g[k + 1], corners[m], corners[(m + 1) % 4]):
+                        hit = True
+                        break
+                if hit:
+                    break
+            if hit:
+                out.append(ln)
+        return out
+
+    def zoom_to_line(self, ln):
+        g = geom.geom_of(ln)
+        if not g:
+            return
+        self.cx = sum(p[0] for p in g) / len(g)
+        self.cy = sum(p[1] for p in g) / len(g)
+        self.pan_x = self.pan_y = 0.0
+        self.invalidate()
+
+    def zoom_to_point(self, p):
+        self.cx, self.cy = p["_east"], p["_north"]
+        self.pan_x = self.pan_y = 0.0
+        self.invalidate()
+
+
+class _Slots:
+    """屏幕占位网格：O(1) 判断某位置是否已被别的标注占用，用于标注防重叠。
+
+    缩到很小的时候如果一刀切不画文字，用户会觉得「一缩小字就没了」；
+    这里改成抽稀而不是丢弃——保证画面上始终有可读的标注。
+    """
+    __slots__ = ("gap", "cells")
+
+    def __init__(self, gap):
+        self.gap = max(8, int(gap))
+        self.cells = set()
+
+    def take(self, x, y):
+        g = self.gap
+        cx, cy = int(x // g), int(y // g)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                if (cx + dx, cy + dy) in self.cells:
+                    return False
+        self.cells.add((cx, cy))
+        return True
+
+
+def _seg_dist(p, a, b):
+    px, py = p
+    ax, ay = a[0], a[1]
+    bx, by = b[0], b[1]
+    vx, vy = bx - ax, by - ay
+    L = vx * vx + vy * vy
+    if L <= 1e-9:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / L))
+    return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
+
+
+# 兼容旧名（selftest / 外部脚本仍可用 View3D）
+View3D = CanvasView

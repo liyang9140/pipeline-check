@@ -1,0 +1,55 @@
+# -*- coding: utf-8 -*-
+"""打包成单文件 exe（需用本机 Python 3.12，带 tkinter）。"""
+import os
+import subprocess
+import sys
+import shutil
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+NAME = "管线质检工具"
+PY = r"C:\Users\a\AppData\Local\Programs\Python\Python312\python.exe"
+
+HIDDEN = [
+    "winrt.windows.media.ocr",
+    "winrt.windows.globalization",
+    "winrt.windows.graphics.imaging",
+    "winrt.windows.storage.streams",
+    "winrt.windows.storage",
+    "winrt.windows.foundation.collections",
+    "winrt.windows.media",
+    "shapefile",
+    "pymupdf",
+]
+
+EXCLUDE = ["onnxruntime", "numpy", "matplotlib", "scipy", "pandas", "PIL",
+           "pymupdf4llm", "pymupdf_layout", "cv2", "IPython", "pytest"]
+
+
+def main():
+    os.chdir(HERE)
+    for d in ("build", "dist", f"{NAME}.spec"):
+        p = os.path.join(HERE, d)
+        if os.path.isdir(p):
+            shutil.rmtree(p, ignore_errors=True)
+        elif os.path.isfile(p):
+            os.remove(p)
+    cmd = [PY, "-m", "PyInstaller", "--noconfirm", "--clean",
+           "--onefile", "--windowed", "--name", NAME,
+           "--collect-all", "winrt"]
+    for h in HIDDEN:
+        cmd += ["--hidden-import", h]
+    for e in EXCLUDE:
+        cmd += ["--exclude-module", e]
+    cmd.append("gui_app.py")
+    print(" ".join(cmd))
+    r = subprocess.run(cmd, cwd=HERE)
+    if r.returncode != 0:
+        print("打包失败")
+        return 1
+    exe = os.path.join(HERE, "dist", NAME + ".exe")
+    print("产物：", exe, "%.1f MB" % (os.path.getsize(exe) / 1048576))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

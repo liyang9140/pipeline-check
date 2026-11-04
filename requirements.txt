@@ -1,0 +1,9 @@
+# 运行必需（Python 3.12，本机自带 tkinter）
+pyshp>=2.3
+pymupdf>=1.24
+
+# Windows OCR（离屏识别扫描件用，仅 Windows 10+）
+# pip install winrt-Windows.Media.Ocr winrt-Windows.Globalization winrt-Windows.Graphics.Imaging winrt-Windows.Storage winrt-Windows.Storage.Streams winrt-Windows.Foundation winrt-Windows.Foundation.Collections
+
+# 打包 exe 用
+# pip install pyinstaller

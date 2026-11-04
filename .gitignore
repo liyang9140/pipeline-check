@@ -1,0 +1,22 @@
+# ── 运行/打包产物 ──
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec
+_ocr_cache/
+_docx_cache/
+*.log
+_st*.log
+
+# ── 临时脚本 / 测试产物 ──
+_patch*.py
+_t_*.py
+_prev*.py
+_prev*.svg
+_prev*.png
+_t_prof*
+
+# ── 系统文件 ──
+Thumbs.db
+desktop.ini

@@ -1,0 +1,284 @@
+# -*- coding: utf-8 -*-
+"""命令行入口：扫描 → 解析（含扫描件 OCR）→ 规则 → 意见书。"""
+import argparse
+import datetime
+import os
+import sys
+
+if __package__ in (None, ""):
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from engine import docs, ocr as ocrmod, rep as repmod, rules, rtki, scan, shpio, rpt
+else:
+    from . import docs, ocr as ocrmod, rep as repmod, rules, rtki, scan, shpio, rpt
+
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+DEFAULT_OCR = {"enabled": True, "dpi": 300, "cert_pages": 6,
+               "check_pages": 3, "report_pages": 2, "sketch_pages": 0}
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def _cert_dates(text):
+    """从证书文字推有效期：发布日期 + 1 年（校准证书常规复校周期）。"""
+    import re
+    out = []
+    flat = re.sub(r"\s+", " ", text or "")
+    m = re.search(r"(?:发布日期|发证日期|Date of Issue)\s*[:：]?\s*(20\d{2})\s*年\s*(\d{1,2})\s*月"
+                  r"\s*(\d{1,2})?\s*日?", flat)
+    if not m:
+        m = re.search(r"(20\d{2})年(\d{1,2})月(\d{1,2})日\s*$", flat)
+    if m:
+        s = datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        try:
+            e = s.replace(year=s.year + 1)
+        except ValueError:
+            e = s.replace(year=s.year + 1, day=28)
+        out.append((s, e))
+    return out
+
+
+def _scan_inventory(files, opt, logf):
+    """全项目 PDF 的扫描件清点：页数 / 扫描页 / 是否已 OCR。"""
+    inv = []
+    for p in files.get("all_pdf", []):
+        try:
+            doc = __import__("pymupdf").open(p)
+            n = len(doc)
+            kinds = [ocrmod.page_kind(doc, i) for i in range(n)]
+            doc.close()
+        except Exception:  # noqa: BLE001
+            continue
+        sc = [i for i, k in enumerate(kinds) if k == "scan"]
+        if sc:
+            inv.append({"file": os.path.basename(p), "path": p, "pages": n,
+                        "scan_pages": sc, "ocr": False})
+    return inv
+
+
+def build_ctx(project_dir, report_pdf, licences, all_rtk=None, all_checks=None,
+              ocr_opt=None):
+    opt = dict(DEFAULT_OCR)
+    if ocr_opt:
+        opt.update(ocr_opt)
+    files = scan.classify(project_dir)
+    name = os.path.basename(project_dir)
+    log(f"  资料扫描：报告 {'✓' if files['report'] else '✗'}；"
+        f"检查记录 {len(files['check_records'])}；检查报告 {len(files['check_report'])}；"
+        f"证书 {len(files['certs'])}；原始记录 {len(files['raw_obs'])}；"
+        f"SHP {len(files['shp_files'])}")
+
+    ostatus = ocrmod.status()
+    enable_ocr = bool(opt["enabled"] and ostatus["available"])
+    log(f"  扫描件识别：{'启用（%s）' % ostatus['lang'] if enable_ocr else '未启用 — ' + str(ostatus['message'])}")
+
+    rep = None
+    if files["report"]:
+        rep = repmod.parse(files["report"])
+        pg = f"{rep['pages']} 页" if rep.get("pages") else "Word 版"
+        log(f"  报告解析：{pg}；汇总表 {len(rep['summary_rows'])} 行；"
+            f"要素表 {len(rep['factor_rows'])} 行；成果表 {len(rep['result_rows'])} 行")
+        if rep.get("project_name") and len(rep["project_name"]) > len(name):
+            name = rep["project_name"]
+
+    shp = shpio.load(files["shp_dir"], log) if files["shp_dir"] else \
+        {"points": [], "lines": [], "areas": [], "files": [], "errors": []}
+    log(f"  入库数据：点 {len(shp['points'])}；线 {len(shp['lines'])}；面 {len(shp['areas'])}")
+
+    rtk_recs, rtk_by_file = [], []
+    for p in files["raw_obs"]:
+        rs = rtki.load(p)
+        if not rs:
+            continue
+        rtk_recs += rs
+        rtk_by_file.append({"path": p, "recs": rs, "summary": rtki.summary(rs),
+                            "keys": {f"{r['name']}|{round(r['north'], 3)}|{round(r['east'], 3)}" for r in rs}})
+    s = rtki.summary(rtk_recs)
+    dates_all = sorted({r["dt"].date() for r in rtk_recs if r["dt"]})
+
+    checks = [docs.parse_check_record(p, ocr_max=opt["check_pages"] if enable_ocr else 0)
+              for p in files["check_records"]]
+    check_reports = [docs.parse_check_report(p, ocr_max=opt["report_pages"] if enable_ocr else 0)
+                     for p in files["check_report"]]
+
+    # 证书：文字层 + OCR
+    cert_text, cert_fields, cert_meta = {}, [], {}
+    for p in files["certs"]:
+        if enable_ocr:
+            r = ocrmod.pdf_text(p, max_pages=opt["cert_pages"], dpi=opt["dpi"], allow_ocr=True,
+                                progress=log if opt.get("verbose") else None)
+            cert_text[p] = r["text"]
+            fld = ocrmod.extract_cert_fields(r["text"])
+            fld["_file"] = os.path.basename(p)
+            fld["_ocr_pages"] = len(r["ocr_pages"])
+            fld["_scan_pages"] = len(r["scan_pages"])
+            cert_fields.append(fld)
+            cert_meta[p] = {"ocr_pages": len(r["ocr_pages"]), "cached": r["cached"],
+                            "scan_pages": r["scan_pages"], "chars": len(r["text"])}
+            if r["ocr_pages"]:
+                log(f"    证书识别：{os.path.basename(p)} OCR {len(r['ocr_pages'])} 页，"
+                    f"{len(r['text'])} 字{'（缓存）' if r['cached'] else ''}")
+        else:
+            cert_text[p] = scan.pdf_text(p, 6)
+
+    inv = _scan_inventory(files, opt, log)
+    n_scan_doc = sum(len(x["scan_pages"]) for x in inv)
+    if inv:
+        log(f"  扫描件：{len(inv)} 个文件 / {n_scan_doc} 页"
+            + ("（已识别）" if enable_ocr else "（未识别，仅登记）"))
+
+    cdates = []
+    for t in cert_text.values():
+        cdates += _cert_dates(t)
+
+    def _as_date(v):
+        if isinstance(v, datetime.datetime):
+            return v.date()
+        if isinstance(v, datetime.date):
+            return v
+        return None
+
+    pro_times = sorted({_as_date(p.get("ProTime")) for p in shp["points"]} - {None})
+
+    # 许可证匹配
+    lic = None
+    for L in licences:
+        if rep and rep["licence_no"] and L.get("no"):
+            a = rep["licence_no"].replace("（", "(").replace("）", ")")
+            b = L["no"].replace("（", "(").replace("）", ")")
+            if a == b or a.replace("FC", "") == b.replace("FC", ""):
+                lic = L
+                break
+        if lic is None and L.get("name") and rep and rep["project_name"]:
+            tail = rep["project_name"].replace("排水管线跟踪测量", "")
+            if L["name"] and L["name"] in tail:
+                lic = L
+    if lic is None and rep and "二期" in (rep["project_name"] or ""):
+        lic = next((L for L in licences if L.get("name") and "二期" in L["name"]), None)
+    if lic is None and rep and "一期" in (rep["project_name"] or ""):
+        lic = next((L for L in licences if L.get("name") and "一期" in L["name"]), None)
+    if lic is None and rep and rep["licence_no"]:
+        best = [L for L in licences if L.get("no")]
+        if best:
+            lic = best[0]
+
+    ctx = {
+        "dir": project_dir, "name": name, "files": files, "rep": rep, "shp": shp,
+        "checks": checks, "check_reports": check_reports, "cert_text": cert_text,
+        "cert_fields": cert_fields, "cert_meta": cert_meta,
+        "cert_dates": cdates, "licence": lic,
+        "ocr": {"enabled": enable_ocr, "status": ostatus, "inventory": inv,
+                "texts": cert_text},
+        "rtk": {"recs": rtk_recs, "summary": s, "files": rtk_by_file,
+                "keys": {f"{r['name']}|{round(r['north'], 3)}|{round(r['east'], 3)}" for r in rtk_recs}},
+        "rtk_dates": max(dates_all) if dates_all else None,
+        "rtk_dates_all": dates_all,
+        "pro_times": pro_times,
+        "all_rtk": [{"dir": d, "name": n, "keys": k, "summary": sm}
+                    for d, n, k, sm in (all_rtk or [])],
+        "all_checks": all_checks or [],
+        "base": os.path.basename,
+    }
+    log(f"  原始记录：{s['n']} 条 / {s['unique']} 点号 / {s['n_days']} 个观测日"
+        f"（{s['dates'][0]}~{s['dates'][1]}）" if s["n"] else "  原始记录：未解析到")
+    log(f"  检查记录：{len(checks)} 份；评分 {[c['scores'] for c in checks]}；"
+        f"证书有效期 {cdates or '未识别'}")
+    return ctx
+
+
+LAST_RESULTS = []
+
+
+def run(root, out_dir=None, ocr_opt=None):
+    global LAST_RESULTS
+    LAST_RESULTS = []
+    projects = scan.find_projects(root)
+    if not projects:
+        log(f"在 {root} 下未发现含成果报告的项目文件夹")
+        return []
+    log(f"发现 {len(projects)} 个项目")
+
+    # 根目录下的规划许可证等公共凭证
+    licences = []
+    for dirpath, dirnames, files in os.walk(root):
+        if dirpath.count(os.sep) - root.count(os.sep) > 1:
+            continue
+        for f in files:
+            if f.lower().endswith(".pdf") and ("许可证" in f):
+                try:
+                    licences.append(docs.parse_licence(os.path.join(dirpath, f)))
+                except Exception as e:  # noqa: BLE001
+                    log(f"  [许可证解析失败] {f}: {e}")
+    log(f"许可证：{[L['no'] for L in licences]}")
+
+    # 先建一遍 RTK 指纹与检查记录指纹（用于跨项目比对）
+    rtk_fp, chk_fp = [], []
+    for d, r in projects:
+        files = scan.classify(d)
+        recs = []
+        for p in files["raw_obs"]:
+            recs += rtki.load(p)
+        if recs:
+            rtk_fp.append((d, os.path.basename(d),
+                           {f"{x['name']}|{round(x['north'], 3)}|{round(x['east'], 3)}" for x in recs},
+                           rtki.summary(recs)))
+        for p in files["check_records"]:
+            c = docs.parse_check_record(p, ocr_max=0)
+            chk_fp.append((d, tuple(c["scores"]), tuple(i["text"] for i in c["items"])))
+
+    results = []
+    for d, r in projects:
+        log(f"══ 审核：{os.path.basename(d)} ══")
+        ctx = build_ctx(d, r, licences, rtk_fp, chk_fp, ocr_opt)
+        findings = rules.check_all(ctx, log)
+        results.append((ctx, findings))
+        log(f"  结果：{ {k: sum(1 for f in findings if f['level'] == k) for k in ('A', 'B', 'C', 'OK', 'MANUAL')} }")
+
+    LAST_RESULTS = results
+
+    out_dir = out_dir or os.path.join(root, "_审核意见")
+    os.makedirs(out_dir, exist_ok=True)
+    files_out = []
+    for ctx, findings in results:
+        p = rpt.write_project(ctx, findings, out_dir)
+        files_out.append(p)
+        log(f"  → {p}")
+    p = rpt.write_summary([(c, f) for c, f in results], out_dir)
+    files_out.append(p)
+    log(f"  → {p}")
+
+    # Word 版（失败不影响 HTML 结果）
+    if (ocr_opt or {}).get("word", True):
+        try:
+            from . import wordrep as wordmod
+        except ImportError:  # 直接运行 cli.py：此时 sys.path 里是父目录
+            from engine import wordrep as wordmod  # type: ignore
+        try:
+            for ctx, findings in results:
+                files_out.append(wordmod.write_project(ctx, findings, out_dir))
+            files_out.append(wordmod.write_summary(results, out_dir))
+            log(f"  → Word：{sum(1 for f in files_out if f.lower().endswith('.docx'))} 个文件")
+        except Exception as e:  # noqa: BLE001
+            log(f"  [Word 导出失败] {e}")
+    return files_out
+
+
+def main():
+    ap = argparse.ArgumentParser(description="地下管线跟踪测量成果质量检查（增强版 v2）")
+    ap.add_argument("path", nargs="?", default=".", help="项目文件夹或根目录")
+    ap.add_argument("-o", "--out", default=None, help="意见书输出目录")
+    ap.add_argument("--no-ocr", action="store_true", help="关闭扫描件识别")
+    ap.add_argument("--dpi", type=int, default=300, help="扫描件识别渲染分辨率（默认 300）")
+    ap.add_argument("--cert-pages", type=int, default=6, help="证书最多识别页数")
+    ap.add_argument("--check-pages", type=int, default=3, help="检查记录最多识别页数")
+    ap.add_argument("-v", "--verbose", action="store_true", help="逐页显示识别进度")
+    a = ap.parse_args()
+    opt = {"enabled": not a.no_ocr, "dpi": a.dpi, "cert_pages": a.cert_pages,
+           "check_pages": a.check_pages, "verbose": a.verbose}
+    run(os.path.abspath(a.path), a.out, opt)
+
+
+if __name__ == "__main__":
+    main()
