@@ -137,8 +137,8 @@ def main():
     chk(lens == sorted(lens, reverse=True), f"路径按长度降序（首条 {lens[0]:.1f} m）")
     chk(all(len({geom.ptype(x) for x, _r in t}) == 1 for t in trs),
         "每条路径只含一个类别")
-    chk(len(trs) <= len({geom.ptype(x) for x in s['lines']}),
-        f"每类只出一条（{len(trs)} 条 ≤ 类别数）")
+    chk(len(trs) >= len({geom.ptype(x) for x in s['lines']}),
+        f"每类至少一条路径（{len(trs)} 条 ≥ 类别数，容差外不强行并接）")
 
     print("\n[6] 纵断面数据与交叉")
     prof = geom.track_profile(tr, pm)

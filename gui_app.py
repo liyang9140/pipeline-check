@@ -80,6 +80,9 @@ class App:
         self.root.after(120, self.pump)
 
     def _on_esc(self, _e=None):
+        if getattr(self.gv, "measure_mode", False):
+            self.gv._cancel_box()      # 视图内自行处理：取消起点或退出量距
+            return "break"
         if getattr(self.gv, "box_mode", False) or self.gv._box_start:
             self.gv.set_box_mode(False)
             self.var_status.set("已退出拉框选线，可正常平移/旋转")
@@ -424,9 +427,16 @@ class App:
         self.btn_profbox = ttk.Button(fr, text="纵断面（拉框多选）", state="disabled",
                                       command=self.start_box_profile)
         self.btn_profbox.pack(fill="x", padx=6, pady=2)
+        self.btn_measure = ttk.Button(fr, text="量距", state="disabled",
+                                      command=self.toggle_measure)
+        self.btn_measure.pack(fill="x", padx=6, pady=2)
+        self.btn_measure_clr = ttk.Button(fr, text="清除量距", state="disabled",
+                                          command=self.clear_measure)
+        self.btn_measure_clr.pack(fill="x", padx=6, pady=2)
         ttk.Label(fr, text="同类管线两端点相距 ≤ 接头容差 即视为同一条管线"
-                           "（不必井号一致）；\n遇三通按走向最顺接主线，其余记为支管，"
-                           "剖面里画一个圆；\n拉框多选每类只出一条，断档用「断 x m」标记跳接。",
+                           "（不必井号一致）；\n整条管线遇三通按走向最顺接主线，"
+                           "容差内没串进主线的同类段记为支管（画圆）；\n"
+                           "拉框多选按容差串出若干条路径，框内管线段全部完整显示。",
                   style="Hint.TLabel", wraplength=210,
                   justify="left").pack(anchor="w", padx=6, pady=(2, 0))
 
@@ -686,7 +696,8 @@ class App:
         self.sel_line = None
         self.tv_clash.delete(*self.tv_clash.get_children())
         self.clash_frame.pack_forget()
-        for b in (self.btn_prof, self.btn_profbox, self.btn_profseg):
+        for b in (self.btn_prof, self.btn_profbox, self.btn_profseg,
+                  self.btn_measure, self.btn_measure_clr):
             b.configure(state="normal")
         self.rebuild_type_bar()
         self.apply_view_opts()
@@ -832,7 +843,8 @@ class App:
             head = (f"── 管线段 {geommod.TYPE_NAME.get(geommod.ptype(obj), geommod.ptype(obj))}"
                     f" Φ{geommod.dia(obj):g} ──\n")
             self.sel_line = obj
-            for b in (self.btn_prof, self.btn_profseg, self.btn_profbox):
+            for b in (self.btn_prof, self.btn_profseg, self.btn_profbox,
+                      self.btn_measure, self.btn_measure_clr):
                 b.configure(state="normal")
         self.attr.insert("end", head)
         for k, val in obj.items():
@@ -876,22 +888,21 @@ class App:
             return
         from engine.profile import ProfileWin
         tol = self.cur_tol()
-        paths = geommod.chain_selection(sel, tol=tol)   # 每类只出一条，断档跳接
+        paths = geommod.chain_selection(sel, tol=tol)   # 容差串接，框内全显示
         try:
             fs = int(float(self.var_font.get()))
         except (tk.TclError, ValueError):
             fs = 9
         types = sorted({geommod.ptype(q) for q in sel})
         n_in = sum(len(p["track"]) for p in paths)
-        n_br = sum(len(p.get("branches") or []) for p in paths)
         hint = (f"框选 {len(sel)} 段 · " +
                 "、".join(geommod.TYPE_NAME.get(t, t) for t in types) +
                 f" · {len(paths)} 条路径")
         ProfileWin(self.root, paths, sel, self._pmap, fs,
                    others=self.gv.lines, title_hint=hint, tol=tol)
         self.var_status.set(
-            f"框选 {len(sel)} 条管线段 → {len(paths)} 条路径"
-            f"（主线 {n_in} 段 + 支管 {n_br} 处），全部在所选范围内")
+            f"框选 {len(sel)} 段 → {len(paths)} 条路径（接头容差 {tol:g} m 内串接，"
+            f"{n_in} 段全部完整显示；窗口顶部下拉可切换路径）")
 
     def cur_tol(self):
         try:
@@ -947,6 +958,20 @@ class App:
         self.var_status.set(
             "拉框选线：在平面图上按住左键拖出矩形，松开即出纵断面；"
             "Esc 或再点按钮可退出（退出后才能平移）" if on else "已退出拉框选线")
+
+    def toggle_measure(self):
+        """量距模式开关：自动切 2D，两点量一段，Esc 退出（已量线段保留）。"""
+        if self.gv.mode != "2d":
+            self.var_mode.set("2d")
+            self.on_mode()
+        on = self.gv.set_measure_mode(not self.gv.measure_mode)
+        try:
+            self.btn_measure.config(text="■ 退出量距（Esc）" if on else "量距")
+        except tk.TclError:
+            pass
+
+    def clear_measure(self):
+        self.gv.clear_measure()
 
     # ── 表格与统计 ──
     def fill_geo_tables(self):
@@ -1298,6 +1323,27 @@ def selftest(path, logfile):
                 except Exception:  # noqa: BLE001
                     w("[10] 按类别显示：\n" + traceback.format_exc())
                     ok = False
+                # 量距（v3.4）：2D 下两点成段、保留、可清除
+                try:
+                    v.set_mode("2d")
+                    r.update()
+                    v.set_measure_mode(True)
+                    mq = (v.measure_mode and v.canvas['cursor'] == 'crosshair')
+                    v._press(type('E', (), {'x': 10, 'y': 10})(), 'left')
+                    mq = mq and len(v.measure_pts) == 1
+                    v._press(type('E', (), {'x': 60, 'y': 30})(), 'left')
+                    mq = mq and len(v.measure_segs) == 1 and not v.measure_pts
+                    v.invalidate()
+                    r.update()
+                    v.clear_measure()
+                    mq = mq and not v.measure_segs
+                    v.set_measure_mode(False)
+                    w(f"[11] 量距：两点成段/保留/清除 {'✓' if mq else '✗'}")
+                    if not mq:
+                        ok = False
+                except Exception:  # noqa: BLE001
+                    w("[11] 量距：\n" + traceback.format_exc())
+                    ok = False
                 # 导出能力
                 tmpd = os.path.join(outdir, "_selftest_export")
                 os.makedirs(tmpd, exist_ok=True)
@@ -1339,7 +1385,7 @@ def selftest(path, logfile):
                 pmod.messagebox.showerror = lambda *a, **k: None
                 top.export_svg()
                 top.destroy()
-                # 拉框 30 段 → 每类只出一条路径，且全部纳入
+                # 拉框 30 段 → 按容差串出若干条路径，且全部纳入、无支管折叠
                 sel = s["lines"][:30]
                 paths = gmod.chain_selection(sel, tol=gmod.JUNC_TOL)
                 top2 = pmod.ProfileWin(r, paths, sel, pmap, 9, others=s["lines"])
@@ -1350,13 +1396,14 @@ def selftest(path, logfile):
                 cover = sum(len(p["track"]) for p in paths) + \
                     sum(len(p.get("branches") or []) for p in paths)
                 top2.destroy()
+                n_types = len({gmod.ptype(x) for x in sel})
                 good9 = (n_pl > 30 and os.path.exists(svg)
                          and os.path.getsize(svg) > 3000
-                         and len(paths) <= len({gmod.ptype(x) for x in sel})
+                         and len(paths) >= n_types
                          and cover == len(sel))
                 w(f"[9] 纵断面：整条管线 {len(trk)} 段 / {L0:.1f} m（支管 {n_br} 处）"
                   f" → {n_pl} 图元，交叉 {n_cross} 处；框选 30 段 → {len(paths)} 条路径"
-                  f"（覆盖 {cover}/30，首页 {n_first} 图元）；"
+                  f"（类别 {n_types}，覆盖 {cover}/30，首页 {n_first} 图元）；"
                   f"SVG {os.path.getsize(svg) if os.path.exists(svg) else 0} B "
                   f"{'✓' if good9 else '✗'}")
                 if not good9:

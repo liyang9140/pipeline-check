@@ -528,8 +528,8 @@ def smart_trace(lines, seed, tol=JUNC_TOL, same_type=True, same_dia=False,
     if len(gaps) != len(track):
         gaps = [0.0] * len(track)
 
-    # 分支定位用的接头里程（跳接不计里程，与 track_profile 口径一致）
-    if marks and track:
+    # 支管定位：以路径各端点的接头里程为锚（跳接不计里程，与 track_profile 一致）
+    if track:
         junc = []
         d = 0.0
         for i, (ln, rev) in enumerate(track):
@@ -546,6 +546,25 @@ def smart_trace(lines, seed, tol=JUNC_TOL, same_type=True, same_dia=False,
             best = min(junc, key=lambda z: math.dist(z[1], node))
             res["branches"].append({"line": bl, "d": best[0], "pt": best[1],
                                     "at_start": at_start})
+            used.add(id(bl))
+        # 兜底扫尾（v3.4）：凡端点落在接头容差内、却因走向/高程守卫没串进
+        # 主线的同类管段，一律记为支管显示——此前这些段不进主线又不进支管，
+        # 剖面上凭空消失，用户以为漏画。支管画圆（管底+管径），不算断档。
+        if collect_branches:
+            for ln in pool:
+                if id(ln) in used:
+                    continue
+                p0, p1 = _ends2(ln)
+                if p0 is None:
+                    continue
+                for at_start, p in ((True, p0), (False, p1)):
+                    best = min(junc, key=lambda z: math.dist(z[1], p))
+                    if math.dist(best[1], p) <= tol:
+                        res["branches"].append({"line": ln, "d": best[0],
+                                                "pt": best[1],
+                                                "at_start": at_start})
+                        used.add(id(ln))
+                        break
     res["track"], res["gaps"] = track, gaps
     ng = sum(1 for v in gaps if v > 0.05)
     if ng:
@@ -557,24 +576,29 @@ def smart_trace(lines, seed, tol=JUNC_TOL, same_type=True, same_dia=False,
 
 
 def chain_selection(lines, tol=JUNC_TOL, gap_max=0.0):
-    """把一组线按类别各自串成「一条」路径（拉框多选用）。
+    """把一组线按类别各自串成若干条路径（拉框多选用）。v3.4 口径：
 
-    与 smart_trace 的差别：不越出所选范围，且断档一律跳接最近段，
-    这样同一类别的框选结果永远是一整条，不会被切成好几页。
-    返回 [smart_trace 结果, ...]，按路径总长降序。
+    · 容差接头 + 走向优先串接，但**不做断档跳接**——两端点相距超过接头容差
+      就是另一条管线，绝不并成一条（旧行为 gap_max=0 时跳接无距离上限，
+      把相距几十米的两条管也串成了一条，不符合口径）；
+    · 串不进任何路径的段每段自成一条路径，保证「框到哪里就显示哪里」；
+    · 框内管线段全部以完整剖面显示，不再折叠成支管圆点
+      （只要类别勾的是污水，框内的污水段就都出剖面，不看数据库点连通性）。
+
+    返回 [smart_trace 结果, ...]，按路径总长降序；路径数 ≥ 类别数。
     """
     by_type = {}
     for ln in lines:
         by_type.setdefault(ptype(ln) or "?", []).append(ln)
     out = []
     for _t, group in by_type.items():
-        group = sorted(group, key=lambda x: -line_len(x))
-        if len(group) == 1:
-            out.append({"track": [(group[0], False)], "gaps": [0.0],
-                        "branches": [], "note": "", "tol": tol})
-            continue
-        out.append(smart_trace(group, group[0], tol=tol, allow_jump=True,
-                               gap_max=gap_max))
+        unused = sorted(group, key=lambda x: -line_len(x))
+        while unused:
+            r = smart_trace(unused, unused[0], tol=tol, allow_jump=False,
+                            collect_branches=False)
+            used_ids = {id(x) for x, _v in r["track"]}
+            unused = [x for x in unused if id(x) not in used_ids]
+            out.append(r)
     out.sort(key=lambda r: -sum(line_len(x) for x, _v in r["track"]))
     return out
 
@@ -741,6 +765,8 @@ def branch_points(track, pmap, branches, gaps=None):
         g = ground_h(p) if p else None
         deep = num(ln.get("StartDeep") if b.get("at_start") else ln.get("EndDeep")) or 0.0
         zb = (g - deep) if g is not None else (num(ln.get("BottomH")) or None)
+        if zb is None:                     # v3.4 兜底：退回线要素自带的端点 Z
+            zb = _z_at(ln, bool(b.get("at_start")))
         if zb is None:
             continue
         dd = dia(ln) / 1000.0

@@ -107,6 +107,11 @@ class CanvasView(tk.Frame):
         self._box_start = None
         self._box_id = None
 
+        # 量距模式（v3.4）：2D 平面上点两点量距离
+        self.measure_mode = False
+        self.measure_pts = []          # 待量距的临时点（世界坐标，0 或 1 个）
+        self.measure_segs = []         # [(p0, p1)] 已量取的线段（世界坐标）
+
         cv = self.canvas
         cv.bind("<ButtonPress-1>", lambda e: self._press(e, "left"))
         cv.bind("<Shift-ButtonPress-1>", lambda e: self._press(e, "pan"))
@@ -493,6 +498,7 @@ class CanvasView(tk.Frame):
         # ⑤ 风险点标记
         if self.marks and self.show_marks and not lq:
             self._draw_marks()
+        self._draw_measure()
 
         self._hint(w, h)
 
@@ -599,6 +605,22 @@ class CanvasView(tk.Frame):
     # ══════════════════ 交互 ══════════════════
     def _press(self, e, kind):
         self.canvas.focus_set()
+        if self.measure_mode and kind == "left" and self.mode == "2d":
+            p = self.to_world(e.x, e.y)
+            if self.measure_pts:
+                a = self.measure_pts.pop()
+                self.measure_segs.append((a, p))
+                self.invalidate()
+                if self.on_status:
+                    self.on_status(
+                        f"量距 {len(self.measure_segs)}：L = {math.dist(a, p):.3f} m"
+                        "（继续点起点量下一段 · Esc 退出）")
+            else:
+                self.measure_pts.append(p)
+                self.invalidate()
+                if self.on_status:
+                    self.on_status(f"量距起点：东 {p[0]:.3f}  北 {p[1]:.3f}（再点终点）")
+            return
         if kind == "box" or self.box_mode:
             self._box_start = (e.x, e.y)
             self.canvas.config(cursor="crosshair")
@@ -611,6 +633,12 @@ class CanvasView(tk.Frame):
         self._lq = True
 
     def _motion(self, e):
+        if self.measure_mode and self.measure_pts and self.mode == "2d":
+            a = self.measure_pts[0]
+            p = self.to_world(e.x, e.y)
+            if self.on_status:
+                self.on_status(f"量距预览：L = {math.dist(a, p):.3f} m（点左键定终点）")
+            return
         if self._box_start:
             if self._box_id:
                 self.canvas.delete(self._box_id)
@@ -723,7 +751,16 @@ class CanvasView(tk.Frame):
         self._hover_xy = None
 
     def _cancel_box(self, _e=None):
-        """Esc：取消正在拉的框；若拉框模式还开着，一并退出（否则平移失效）。"""
+        """Esc：量距模式下先取消起点、再退出量距；拉框同理取消/退出。"""
+        if self.measure_mode:
+            if self.measure_pts:
+                self.measure_pts = []
+                self.invalidate()
+                if self.on_status:
+                    self.on_status("已取消量距起点（再按 Esc 退出量距模式）")
+                return
+            self.set_measure_mode(False)
+            return
         if self._box_id:
             self.canvas.delete(self._box_id)
             self._box_id = None
@@ -750,6 +787,57 @@ class CanvasView(tk.Frame):
             self.on_status("拉框选线已开启：按住左键拖出矩形（Esc 退出）"
                            if self.box_mode else "已退出拉框选线")
         return self.box_mode
+
+    def set_measure_mode(self, on, quiet=False):
+        """开/关量距模式（仅 2D 平面有效）；退出后已量线段保留。"""
+        self.measure_mode = bool(on)
+        self.measure_pts = []
+        self.canvas.config(cursor="crosshair" if self.measure_mode else "")
+        if not quiet and self.on_status:
+            self.on_status("量距模式：在平面图上依次点起点、终点（Esc 退出）"
+                           if self.measure_mode else "已退出量距模式（已量线段保留）")
+        return self.measure_mode
+
+    def clear_measure(self):
+        """清空全部量距线段。"""
+        self.measure_segs = []
+        self.measure_pts = []
+        self.invalidate()
+        if self.on_status:
+            self.on_status("已清除全部量距线段")
+
+    def _draw_measure(self):
+        """量距线段与标注（世界坐标，随缩放平移联动）。"""
+        if not self.measure_segs and not self.measure_pts:
+            return
+        cv = self.canvas
+        world = []
+        for a, b in self.measure_segs:
+            world += [a, b]
+        pend = list(self.measure_pts)
+        xyz = [(p[0], p[1], self.cz) for p in world + pend]
+        proj = self._proj(xyz)
+        n = len(self.measure_segs)
+        for i in range(n):
+            pa, pb = proj[2 * i], proj[2 * i + 1]
+            L = math.dist(self.measure_segs[i][0], self.measure_segs[i][1])
+            cv.create_line(pa[0], pa[1], pb[0], pb[1], fill="#c0392b", width=2,
+                           dash=(6, 3))
+            for p in (pa, pb):
+                cv.create_oval(p[0] - 3, p[1] - 3, p[0] + 3, p[1] + 3,
+                               outline="#c0392b", width=2)
+            mx, my = (pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2
+            cv.create_rectangle(mx - 27, my - 10, mx + 27, my + 10,
+                                fill="#ffffff", outline="#c0392b")
+            cv.create_text(mx, my, text=f"{L:.2f} m", fill="#c0392b",
+                           font=("Microsoft YaHei UI", max(8, self.font_size)))
+        for j, _p in enumerate(pend):
+            q = proj[2 * n + j]
+            r = 6
+            cv.create_line(q[0] - r, q[1], q[0] + r, q[1], fill="#c0392b", width=2)
+            cv.create_line(q[0], q[1] - r, q[0], q[1] + r, fill="#c0392b", width=2)
+            cv.create_oval(q[0] - r, q[1] - r, q[0] + r, q[1] + r,
+                           outline="#c0392b", width=2)
 
     # ══════════════════ 屏幕 ↔ 世界（2D） ══════════════════
     def to_world(self, sx, sy):

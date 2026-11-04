@@ -53,17 +53,32 @@ def main():
     chk(bad == 0, f"{len(tr)} 段全部在容差内衔接（超差 {bad} 处）")
     chk(all(geom.ptype(x) == geom.ptype(seed) for x, _v in tr), "追踪结果同类别")
 
-    print("\n[2] 拉框多选：每类一条，全覆盖")
+    print("\n[2] 拉框多选：按容差串成若干条，全覆盖、不越容差")
     for sel, name in ((s['lines'][:30], "前30段"), (s['lines'], "全部")):
         paths = geom.chain_selection(sel, tol=10.0)
         types = {geom.ptype(x) for x in sel}
         cover = sum(len(p['track']) for p in paths) + \
             sum(len(p.get('branches') or []) for p in paths)
-        chk(len(paths) <= len(types), f"{name}：{len(sel)} 段 → {len(paths)} 条路径"
-                                      f"（类别 {len(types)}）")
-        chk(cover == len(sel), f"{name}：覆盖 {cover}/{len(sel)} 段")
+        chk(len(paths) >= len(types), f"{name}：{len(sel)} 段 → {len(paths)} 条路径"
+                                      f"（类别 {len(types)}，路径数 ≥ 类别数）")
+        chk(cover == len(sel), f"{name}：覆盖 {cover}/{len(sel)} 段（框到就显示）")
+        bad = 0
+        for p in paths:
+            tr = p['track']
+            for i in range(len(tr) - 1):
+                a, ra = tr[i]
+                b, rb = tr[i + 1]
+                pa = geom.geom_of(a)[0 if ra else -1]
+                pb = geom.geom_of(b)[-1 if rb else 0]
+                if geom.line_len(a) < 0.01:
+                    continue
+                import math
+                if math.dist(pa, pb) > 10.5:
+                    bad += 1
+        chk(bad == 0, f"{name}：相邻段全部在容差内衔接（越容差 {bad} 处，"
+                      f"超过容差绝不并成一条）")
         mx = max([len(p['track']) for p in paths] or [0])
-        chk(mx >= min(len(sel) // 2, 2), f"{name}：最长路径 {mx} 段（不再切碎）")
+        chk(mx >= 1, f"{name}：最长路径 {mx} 段")
 
     print("\n[3] 剖面数据：断档不累里程")
     paths = geom.chain_selection(s['lines'][:60], tol=10.0)
