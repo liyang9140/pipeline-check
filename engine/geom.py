@@ -733,9 +733,18 @@ def track_profile(track, pmap, gaps=None):
                 if b_first is None:
                     b_first = bv
                 b_last = bv
-            if out["d"] and i == 0 and jump <= 0.05:   # 正常接头：只记一次
-                acc += lens[0] if lens else 0.0
-                continue
+            if out["d"] and i == 0 and jump <= 0.05:
+                # 正常接头（同井）：两段管底一致时只记一次；不一致（跌水井，
+                # 如浅管接入深埋微顶管）必须把本段起点也记上——否则上一段的
+                # 末端标高会被一条斜线一路"拉"到本段末端，真实的跌水竖坎消失，
+                # 深管段在剖面上只剩一个尖角，看起来像没画。
+                pb = out["b"][-1] if out["b"] else None
+                pg = out["g"][-1] if out["g"] else None
+                same = ((bv is None or pb is None or abs(bv - pb) < 0.02) and
+                        (gv is None or pg is None or abs(gv - pg) < 0.02))
+                if same:
+                    acc += lens[0] if lens else 0.0
+                    continue
             out["d"].append(d + acc)
             out["g"].append(gv)
             out["b"].append(bv)

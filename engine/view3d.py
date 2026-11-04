@@ -739,7 +739,7 @@ class CanvasView(tk.Frame):
             w = self.canvas.winfo_width() / 2
             h = self.canvas.winfo_height() / 2
             ux = (e.x - w - self.pan_x) / self.scale
-            uy = (e.y - h - self.pan_y) / self.scale
+            uy = (h + self.pan_y - e.y) / self.scale   # 与 to_world 同口径（y 翻转）
             ca, sa = math.cos(self.yaw), math.sin(self.yaw)
             e_ = self.cx + ux * ca + uy * sa
             n_ = self.cy - ux * sa + uy * ca
@@ -844,7 +844,9 @@ class CanvasView(tk.Frame):
         w = self.canvas.winfo_width() / 2
         h = self.canvas.winfo_height() / 2
         ux = (sx - w - self.pan_x) / self.scale
-        uy = (sy - h - self.pan_y) / self.scale
+        # 屏幕y向下为正、世界北向向上为正：v = (hh - sy)/s，与 _proj 的 hh - v*s 严格互逆。
+        # 旧写法 (sy - hh)/s 差一个负号 → 量距点位竖直镜像错位、拉框选中的也是镜像区域。
+        uy = (h + self.pan_y - sy) / self.scale
         ca, sa = math.cos(self.yaw), math.sin(self.yaw)
         return (self.cx + ux * ca + uy * sa, self.cy - ux * sa + uy * ca)
 
