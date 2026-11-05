@@ -39,6 +39,14 @@ _build.py        PyInstaller 打包脚本
 
 ## 版本
 
+- **v3.6.1 无 MDB 项目支持（沪南二期案例）**：
+  `datasource.enrich_from_result_table`——散装 SHP 无点号字段且无 MDB 时，
+  解析成果报告成果表（点号/横坐标/纵坐标/管线标高/埋深/附属物标高），
+  按**坐标一对一贪心匹配**（≤0.6 m）回填点号与标高；近邻高程冲突的高程源
+  扩展为 MDB 地面 → 成果表附属物 → SHP GroundH，主编号扩展为
+  `WS/YS+数字 或 纯数字`；`scan.classify` 跳过嵌套子项目（内含成果报告的
+  子目录，防止沪南放进嘉唐目录后数据串包）；docxio 修复 Word COM 转换
+  （正斜杠路径 + PowerShell GBK 输出解码导致的假失败）。
 - **v3.6 问题图层 DXF 导出**：新增 `engine/dxfexp.py`（零第三方依赖）。
   把五类空间问题各导出为一个 DXF 图层（R12 / AC1009 / ANSI_936 码页，
   CASS、AutoCAD 直接打开）：`A-管底驼峰-孤立高点`、`A-倒流段-流向已赋逆坡`、

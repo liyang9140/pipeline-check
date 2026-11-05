@@ -36,6 +36,27 @@ def main():
            "rise": 1.0, "length": 10.0, "pct": 10.0, "flow": "1", "gid": "x"}
     chk("seg_text 含井号与管底", "A→B" in datasource.seg_text(seg) and "1.000" in datasource.seg_text(seg))
 
+    # ── 1b. 成果表坐标回填（无 MDB 项目，纯逻辑）──
+    shp_fake = {"points": [
+        {"GID": "g1", "X": 100.0, "Y": 50.0},
+        {"GID": "g2", "X": 200.0, "Y": 60.0},
+        {"GID": "g3", "X": 100.05, "Y": 50.02},   # 与 g1 同近 12 号点，一对一防重
+    ], "lines": [{"GID": "L1", "StGlobalID": "g1", "EdGlobalID": "g2"}]}
+    rows_fake = [
+        {"name": "12", "east": 50.01, "north": 100.02, "pipe_h": -1.5,
+         "app_h": 4.0, "depth": 5.5},
+        {"name": "13", "east": 60.0, "north": 200.0, "pipe_h": None,
+         "app_h": 3.0, "depth": None},
+    ]
+    n2 = datasource.enrich_from_result_table(shp_fake, rows_fake, quiet)
+    names = [p.get("Name") for p in shp_fake["points"]]
+    chk("成果表回填一对一（近邻点不共用一号）",
+        n2 == 2 and sorted(x for x in names if x) == ["12", "13"], names)
+    chk("回填携带管线标高", shp_fake["points"][0].get("REP_PipeH") == -1.5)
+    chk("线端点名已连带回填",
+        shp_fake["lines"][0]["NameStart"] == "12"
+        and shp_fake["lines"][0]["NameEnd"] == "13")
+
     # ── 2. 空数据守卫：0 条数据时数据库类不得报 OK ──
     empty = {"shp": {"points": [], "lines": [], "areas": [], "files": [], "errors": []},
              "files": {"zip_files": [], "shp_dir": None, "mdb": None},

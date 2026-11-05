@@ -113,6 +113,25 @@ def is_cert(path):
     return False
 
 
+def _nested_project_dirs(project_dir):
+    """项目目录内的「子项目」目录（其下有自己的成果报告）——classify 整体跳过。
+
+    场景：沪南二期文件夹被放进嘉唐项目里，若不跳过，沪南的散装 SHP
+    会被算进嘉唐的入库数据（点数对不上、点号回填为 0）。
+    """
+    out = set()
+    for dirpath, _dirs, files in os.walk(project_dir):
+        if dirpath == project_dir:
+            continue
+        for f in files:
+            if f.startswith("~$") or not f.lower().endswith((".pdf", ".doc", ".docx")):
+                continue
+            if is_report(os.path.join(dirpath, f)):
+                out.add(dirpath)
+                break
+    return out
+
+
 def classify(project_dir):
     info = {
         "dir": project_dir, "report": None, "check_records": [], "check_report": [],
@@ -121,9 +140,11 @@ def classify(project_dir):
         "design": [], "licence": [],
         "photos": 0, "all_pdf": [], "word_reports": [], "extra_xls": [],
     }
+    skip = _nested_project_dirs(project_dir)
     for dirpath, dirnames, files in os.walk(project_dir):
         dirnames[:] = [d for d in dirnames
-                       if not d.startswith("_") and d.lower() not in _SKIP_DIRS]
+                       if not d.startswith("_") and d.lower() not in _SKIP_DIRS
+                       and os.path.join(dirpath, d) not in skip]
         if os.path.basename(dirpath).startswith("_"):
             continue
         for f in files:

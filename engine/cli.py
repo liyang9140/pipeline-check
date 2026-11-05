@@ -97,6 +97,9 @@ def build_ctx(project_dir, report_pdf, licences, all_rtk=None, all_checks=None,
     shp = shpio.load(shp_dir, log) if shp_dir else \
         {"points": [], "lines": [], "areas": [], "files": [], "errors": []}
     datasource.enrich(shp, mdb, log)
+    if not any((p.get("Name") or "").strip() for p in shp["points"]):
+        # 无 MDB（散装 SHP 无点号字段）时用成果表按坐标匹配回填
+        datasource.enrich_from_result_table(shp, (rep or {}).get("result_rows") or [], log)
     flow = datasource.flow_analysis(shp, log)
     src = "散落SHP" if files["shp_dir"] else ("ZIP解压" if shp_dir else "无SHP")
     log(f"  入库数据（{src}）：点 {len(shp['points'])}；线 {len(shp['lines'])}；"

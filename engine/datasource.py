@@ -276,6 +276,58 @@ def enrich(shp, mdb, log=print):
     return shp
 
 
+def enrich_from_result_table(shp, result_rows, log=print, tol=0.6):
+    """无 MDB 时的点号回填兜底：成果表按坐标匹配 SHP 点。
+
+    成果表 east=横坐标（东）、north=纵坐标（北）；SHP 属性 X=北、Y=东。
+    一对一贪心匹配（距离 ≤tol 米），命中后回填 Name / REP_PipeH（管线标高=
+    管底）/ REP_AppH（附属物标高）/ REP_Depth（埋深），供驼峰与近邻冲突分析用。
+    """
+    cands = []
+    for r in result_rows or []:
+        nm = (r.get("name") or "").strip()
+        e, no = _f(r.get("east")), _f(r.get("north"))
+        if nm and e is not None and no is not None:
+            cands.append([e, no, nm, _f(r.get("pipe_h")),
+                          _f(r.get("app_h")), _f(r.get("depth")), None])
+    if not cands:
+        _log(log, "  成果表无可用点位，跳过坐标回填")
+        return 0
+    pts = [p for p in shp.get("points", [])
+           if _f(p.get("X")) is not None and _f(p.get("Y")) is not None]
+    pairs = []
+    for pi, p in enumerate(pts):
+        nx, ey = _f(p.get("X")), _f(p.get("Y"))
+        for ci, c in enumerate(cands):
+            d = math.hypot(ey - c[0], nx - c[1])
+            if d <= tol:
+                pairs.append((d, pi, ci))
+    pairs.sort()
+    used_p, used_c = set(), set()
+    for d, pi, ci in pairs:
+        if pi in used_p or ci in used_c:
+            continue
+        used_p.add(pi)
+        used_c.add(ci)
+        p, c = pts[pi], cands[ci]
+        p["Name"] = c[2]
+        p["REP_PipeH"] = c[3]
+        p["REP_AppH"] = c[4]
+        p["REP_Depth"] = c[5]
+        p["REP_Match"] = round(d, 3)
+    n = len(used_p)
+    g2n = {(p.get("GID") or "").strip(): (p.get("Name") or "").strip()
+           for p in shp.get("points", [])}
+    g2n = {k: v for k, v in g2n.items() if v}
+    for l in shp.get("lines", []):
+        if not (l.get("NameStart") or "").strip():
+            l["NameStart"] = g2n.get((l.get("StGlobalID") or "").strip(), "")
+        if not (l.get("NameEnd") or "").strip():
+            l["NameEnd"] = g2n.get((l.get("EdGlobalID") or "").strip(), "")
+    _log(log, f"  成果表坐标回填点号：{n}/{len(shp.get('points', []))} 个管线点（≤{tol} m）")
+    return n
+
+
 def prepare(project_dir, files, log=print):
     """返回 (shp_dir, mdb_data)。兼容三种交付形态：
        ① 散落 SHP  ② ZIP 内 SHP  ③ 只有 MDB（无 SHP 时仍需读元数据）
@@ -351,10 +403,11 @@ def flow_analysis(shp, log=print):
                            "span": v - min(peer_zs)})
 
     # 主编号井位近邻高程冲突：两口井相距很近却给出不同地面高程。
-    # 只取纯数字主编号（WS12/YS30），排除带字母后缀的井室附属点
+    # 主编号 = WS/YS+数字 或 纯数字（沪南类成果表点号），排除带字母后缀的井室附属点
     #（本项目 2 m 内近邻对 575 组，绝大多数是同一井室的轮廓采样点，不能当重复点报）。
     main_pts = [p for p in pts
-                if re.fullmatch(r"(WS|YS)\d+", (p.get("Name") or "").strip().upper())
+                if re.fullmatch(r"(?:(?:WS|YS)\d+|\d{1,5})",
+                                (p.get("Name") or "").strip().upper())
                 and p.get("X") is not None and p.get("Y") is not None]
     conflicts = []
     for i, a in enumerate(main_pts):
@@ -364,7 +417,8 @@ def flow_analysis(shp, log=print):
                                   float(a["Y"]) - float(b["Y"]))
             except (TypeError, ValueError):
                 continue
-            ga, gb = a.get("MDB_GroundH"), b.get("MDB_GroundH")
+            ga = a.get("MDB_GroundH") or a.get("REP_AppH") or _f(a.get("GroundH"))
+            gb = b.get("MDB_GroundH") or b.get("REP_AppH") or _f(b.get("GroundH"))
             if dist <= 2.5 and ga is not None and gb is not None and abs(ga - gb) >= 0.5:
                 conflicts.append({"a": (a.get("Name") or "").strip(),
                                   "b": (b.get("Name") or "").strip(),

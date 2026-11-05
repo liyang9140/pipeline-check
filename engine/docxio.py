@@ -113,14 +113,20 @@ def _convert_by_word(path, dst):
     ps = shutil.which("powershell") or shutil.which("pwsh")
     if not ps:
         return False
-    script = _PS_CONVERT.format(src=path.replace('"', '`"'), dst=dst.replace('"', '`"'))
+    # Word COM 打不开正斜杠路径，统一换成反斜杠
+    src_bs = os.path.abspath(path).replace("/", "\\")
+    dst_bs = os.path.abspath(dst).replace("/", "\\")
+    script = _PS_CONVERT.format(src=src_bs.replace('"', '`"'), dst=dst_bs.replace('"', '`"'))
     try:
         r = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command", script],
-                           capture_output=True, text=True, timeout=90,
+                           capture_output=True, timeout=90,
                            creationflags=0x08000000)   # CREATE_NO_WINDOW
+        # PowerShell 输出按系统 ANSI 码页（中文系统 = GBK）解码，不指定编码
+        # 会按 UTF-8 读 GBK 字节导致读取线程 UnicodeDecodeError
         if os.path.exists(dst) and os.path.getsize(dst) > 1024:
             return True
-        sys.stderr.write("[docx] Word 转换失败：%s\n" % (r.stderr or r.stdout)[-300:])
+        err = (r.stderr or r.stdout or b"").decode("mbcs", "replace")[-300:]
+        sys.stderr.write("[docx] Word 转换失败：%s\n" % err)
     except Exception as e:  # noqa: BLE001
         sys.stderr.write("[docx] Word 转换异常：%s\n" % e)
     return False
