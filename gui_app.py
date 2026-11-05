@@ -90,8 +90,16 @@ class App:
 
     # ══════════════════ 顶部 ══════════════════
     def _build_toolbar(self):
+        # 首行：署名（界面左上角）+ 版本号
+        head = ttk.Frame(self.root)
+        head.pack(fill="x", padx=12, pady=(10, 0))
+        ttk.Label(head, text="黄波  QQ：799144685",
+                  font=("Microsoft YaHei UI", 10, "bold"),
+                  foreground="#1a3a6b").pack(side="left")
+        ttk.Label(head, text=f"v{__version__}", style="Hint.TLabel").pack(side="right")
+
         bar = ttk.Frame(self.root)
-        bar.pack(fill="x", padx=12, pady=(10, 4))
+        bar.pack(fill="x", padx=12, pady=(6, 4))
 
         ttk.Label(bar, text="项目目录").pack(side="left")
         self.var_dir = tk.StringVar()

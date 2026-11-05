@@ -2,7 +2,9 @@
 __pycache__/
 *.py[cod]
 build/
+build3/
 dist/
+dist3/
 *.spec
 _ocr_cache/
 _docx_cache/
