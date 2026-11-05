@@ -43,10 +43,21 @@ def _date_pairs(text):
 
 
 def parse(path):
-    """报告解析入口：按扩展名分派 PDF / Word。"""
-    if path.lower().endswith((".doc", ".docx")):
-        return parse_docx(path)
-    return parse_pdf(path)
+    """报告解析入口：按扩展名分派 PDF / Word。
+
+    v3.5：同一份报告常并存两套编号 —— 封面「成果编号 SNCL…」与
+    技术说明书/汇总表/成果表「项目编号 GXGC…」（后者才是入库工程号）。
+    旧版只取第一处，导致把本项目自己的检查记录误判成「套用其他项目表格」。
+    这里保留 project_no（封面，用于意见书命名），另收集全部候选供身份核验。
+    """
+    r = parse_docx(path) if path.lower().endswith((".doc", ".docx")) else parse_pdf(path)
+    full = r.get("full") or ""
+    cands = {x.replace(" ", "") for x in re.findall(
+        r"(?:项目编号|工程编号|成果编号)\s*[:：]?\s*\|?\s*([A-Z]{2,8}\s*\d{6,})", full)}
+    if r.get("project_no"):
+        cands.add(str(r["project_no"]).replace(" ", ""))
+    r["project_no_all"] = sorted(cands)
+    return r
 
 
 def parse_pdf(pdf_path):

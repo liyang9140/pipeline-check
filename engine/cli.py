@@ -7,9 +7,11 @@ import sys
 
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from engine import docs, ocr as ocrmod, rep as repmod, rules, rtki, scan, shpio, rpt
+    from engine import (docs, ocr as ocrmod, rep as repmod, rules, rtki,
+                        scan, shpio, rpt, datasource)
 else:
-    from . import docs, ocr as ocrmod, rep as repmod, rules, rtki, scan, shpio, rpt
+    from . import (docs, ocr as ocrmod, rep as repmod, rules, rtki,
+                   scan, shpio, rpt, datasource)
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -83,9 +85,16 @@ def build_ctx(project_dir, report_pdf, licences, all_rtk=None, all_checks=None,
         if rep.get("project_name") and len(rep["project_name"]) > len(name):
             name = rep["project_name"]
 
-    shp = shpio.load(files["shp_dir"], log) if files["shp_dir"] else \
+    # v3.5：入库数据可能是散落 SHP、ZIP 内 SHP，或仅 MDB；并回填 MDB 点号
+    shp_dir, mdb = datasource.prepare(project_dir, files, log)
+    shp = shpio.load(shp_dir, log) if shp_dir else \
         {"points": [], "lines": [], "areas": [], "files": [], "errors": []}
-    log(f"  入库数据：点 {len(shp['points'])}；线 {len(shp['lines'])}；面 {len(shp['areas'])}")
+    datasource.enrich(shp, mdb, log)
+    flow = datasource.flow_analysis(shp, log)
+    src = "散落SHP" if files["shp_dir"] else ("ZIP解压" if shp_dir else "无SHP")
+    log(f"  入库数据（{src}）：点 {len(shp['points'])}；线 {len(shp['lines'])}；"
+        f"面 {len(shp['areas'])}；点号 {flow['n_named']} 个；"
+        f"MDB {len(mdb)} 表")
 
     rtk_recs, rtk_by_file = [], []
     for p in files["raw_obs"]:
@@ -166,6 +175,7 @@ def build_ctx(project_dir, report_pdf, licences, all_rtk=None, all_checks=None,
 
     ctx = {
         "dir": project_dir, "name": name, "files": files, "rep": rep, "shp": shp,
+        "mdb": mdb, "flow": flow,
         "checks": checks, "check_reports": check_reports, "cert_text": cert_text,
         "cert_fields": cert_fields, "cert_meta": cert_meta,
         "cert_dates": cdates, "licence": lic,
@@ -266,7 +276,7 @@ def run(root, out_dir=None, ocr_opt=None):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="地下管线跟踪测量成果质量检查（增强版 v2）")
+    ap = argparse.ArgumentParser(description="地下管线跟踪测量成果质量检查（v3.5.2 数据源/底标高增强版）")
     ap.add_argument("path", nargs="?", default=".", help="项目文件夹或根目录")
     ap.add_argument("-o", "--out", default=None, help="意见书输出目录")
     ap.add_argument("--no-ocr", action="store_true", help="关闭扫描件识别")

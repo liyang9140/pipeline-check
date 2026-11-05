@@ -4,6 +4,8 @@ import datetime
 import html as H
 import os
 
+from . import __version__
+
 CSS = """
 :root{--ink:#1c2430;--sub:#5b6675;--line:#d8dee7;--bg:#fff;--soft:#f6f8fa;
 --a:#c62828;--a-bg:#fdecec;--b:#b26a00;--b-bg:#fff5e6;--c:#1565c0;--c-bg:#eef3fb;
@@ -198,9 +200,10 @@ def write_project(ctx, findings, out_dir):
     h.append('<li>整改完成后附《整改回复单》，按本意见书序号逐条说明处理情况，并附证据（截图/照片/更正页）。</li>')
     h.append('<li>电子成果（SHP/MDB）与报告、成果表应同步更正，三者保持一致后再入库。</li></ol>')
 
-    h.append(f'<div class="foot">本意见书由「管线成果质检增强版 v2」自动生成：'
-             f'报告文本、入库数据（点/线/面三层）、原始观测记录、检查记录、检定证书、规划许可证六源交叉核查；'
-             f'扫描件正文、图面整饰、规划要素差值的验收裁定仍需人工判断。<br>'
+    h.append(f'<div class="foot">本意见书由「地下管线成果质检工具 v{__version__}」自动生成：'
+             f'报告文本、入库数据（ZIP 内 SHP + MDB 点号回填，点/线/面三层）、原始观测记录、'
+             f'检查记录、检定证书、规划许可证交叉核查，含雨污水倒流与底标高连续性专项判定；'
+             f'扫描件正文、图面整饰、流向编码约定、规划要素差值的验收裁定仍需人工判断。<br>'
              f'生成时间 {datetime.datetime.now():%Y-%m-%d %H:%M}　·　'
              f'规则依据 DG/TJ 08-85-2020 现行条文（3.4 精度、3.5 设计与总结、8.1 检查、8.2 检查验收、8.4 入库）</div>')
     h.append('</div></body></html>')

@@ -1,0 +1,139 @@
+# -*- coding: utf-8 -*-
+"""v3.5 回归：ZIP/MDB 数据源接入、点号回填、倒流、底标高驼峰、空数据守卫。
+
+用法：
+    python _test_v35.py [项目目录]
+不传项目目录时用源码目录的上级（即交付项目根）。
+无 ZIP/MDB 的环境会跳过对应集成项，只跑纯逻辑用例，仍返回 0。
+"""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+from engine import datasource, rules, scan, shpio  # noqa: E402
+
+PASS, FAIL = [], []
+
+
+def chk(name, cond, info=""):
+    (PASS if cond else FAIL).append(name)
+    print(("  [OK] " if cond else "  [!!] ") + name + (" — " + str(info) if info else ""))
+
+
+def quiet(*_a):
+    pass
+
+
+def main():
+    prj = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(HERE)
+    print("项目：", prj)
+
+    # ── 1. 纯逻辑：seg_text / 孤立驼峰构造 ──
+    seg = {"start": "A", "end": "B", "dia": 600, "z_start": 1.0, "z_end": 2.0,
+           "rise": 1.0, "length": 10.0, "pct": 10.0, "flow": "1", "gid": "x"}
+    chk("seg_text 含井号与管底", "A→B" in datasource.seg_text(seg) and "1.000" in datasource.seg_text(seg))
+
+    # ── 2. 空数据守卫：0 条数据时数据库类不得报 OK ──
+    empty = {"shp": {"points": [], "lines": [], "areas": [], "files": [], "errors": []},
+             "files": {"zip_files": [], "shp_dir": None, "mdb": None},
+             "rep": None, "mdb": {}, "flow": {}, "checks": [], "check_reports": [],
+             "cert_text": {}, "cert_fields": [], "cert_meta": {}, "cert_dates": [],
+             "licence": None, "ocr": {}, "rtk": {"recs": [], "summary": {}, "keys": set()},
+             "rtk_dates": None, "rtk_dates_all": [], "pro_times": [],
+             "all_rtk": [], "all_checks": [], "base": os.path.basename}
+    fs = rules.check_all(empty, quiet)
+    bogus = [x["title"] for x in fs if x["level"] == "OK" and x["group"] in rules.DB_GROUPS]
+    chk("空数据不产生数据库类 OK", not bogus, bogus[:3])
+    chk("空数据给出 MANUAL 降级项", any(x["level"] == "MANUAL" for x in fs))
+    chk("空数据给出 A 级『入库数据未加载』",
+        any(x["level"] == "A" and "未加载" in x["title"] for x in fs))
+
+    # ── 3. 集成：ZIP 解压 + MDB 读取 + 点号回填 ──
+    files = scan.classify(prj)
+
+    # 3a. 资料分类抗污染：源码目录的 requirements.txt、PyInstaller warn-*.txt、
+    #     纵断面自测 csv 不得算作外业观测记录
+    junk = [p for p in files["raw_obs"]
+            if "build" in p.replace("\\", "/").split("/")
+            or os.path.basename(p).startswith(("requirements", "_t_", "warn-"))]
+    chk("原始观测记录不含构建产物/源码临时文件", not junk, junk[:3])
+    chk("原始观测记录只保留真实 RTK 导出", len(files["raw_obs"]) == 1,
+        [os.path.basename(x) for x in files["raw_obs"]])
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        fake = os.path.join(td, "warn-xx.txt")
+        open(fake, "w", encoding="utf-8").write(
+            "This file lists modules PyInstaller was not able to find.\n" * 10)
+        fake_csv = os.path.join(td, "profile.csv")
+        open(fake_csv, "w", encoding="utf-8").write(
+            "里程(m),地面标高(m),管底标高(m)\n0.000,5.629,2.280\n7.897,5.677,2.334\n")
+        chk("_is_raw_obs 拒绝非 RTK 文本", not scan._is_raw_obs(fake))
+        chk("_is_raw_obs 拒绝剖面 csv", not scan._is_raw_obs(fake_csv))
+    projects = scan.find_projects(prj)
+    bad_prj = [d for d, _ in projects
+               if any(seg in ("build", "dist", "__pycache__")
+                      for seg in d.replace("\\", "/").split("/"))]
+    chk("find_projects 不把构建目录当项目", not bad_prj, bad_prj[:2])
+
+    has_zip = any(files.get("zip_files") or [])
+    has_mdb = bool(files.get("mdb"))
+    if not (has_zip or files.get("shp_dir")):
+        print("  (无入库数据，跳过集成项)")
+        return summary()
+    shp_dir, mdb = datasource.prepare(prj, files, quiet)
+    chk("取到可用 SHP 目录", bool(shp_dir) and os.path.isdir(shp_dir or ""), shp_dir)
+    shp = shpio.load(shp_dir, quiet)
+    chk("读到点要素", len(shp["points"]) > 0, len(shp["points"]))
+    chk("读到线要素", len(shp["lines"]) > 0, len(shp["lines"]))
+    if has_mdb:
+        chk("MDB 表读取成功", len(mdb) > 0, len(mdb))
+    datasource.enrich(shp, mdb, quiet)
+    fl = datasource.flow_analysis(shp)
+    chk("点号已回填", fl["n_named"] > 0, f"{fl['n_named']}/{len(shp['points'])}")
+    chk("管段全部纳入分析", len(fl["segments"]) == len(shp["lines"]),
+        f"{len(fl['segments'])}/{len(shp['lines'])}")
+
+    # ── 4. 倒流 / 底标高判定的已知样本 ──
+    if fl["n_named"]:
+        names = {s["start"].upper() for s in fl["confirmed"] + fl["suspect"]}
+        hit = {"WS23", "YS22", "YS26"} & names
+        chk("点名井位 WS23/YS22/YS26 命中倒流清单", len(hit) == 3, sorted(hit))
+        chk("已赋流向逆坡与疑似倒流均可检出",
+            len(fl["confirmed"]) > 0 and len(fl["suspect"]) > 0,
+            f"{len(fl['confirmed'])} / {len(fl['suspect'])}")
+        cam = {c["well"].upper() for c in fl["camels"]}
+        chk("孤立驼峰检出 WS56", "WS56" in cam, sorted(cam))
+        ws56 = next((c for c in fl["camels"] if c["well"].upper() == "WS56"), None)
+        if ws56:
+            chk("WS56 管底 -4.088 且高出两端 >1 m",
+                abs(ws56["z"] + 4.088) < 0.002 and ws56["span"] > 1.0,
+                f"z={ws56['z']:.3f} span={ws56['span']:.3f}")
+        cf = fl.get("near_conflicts") or []
+        pair = {frozenset((c["a"].upper(), c["b"].upper())) for c in cf}
+        chk("近邻高程冲突检出 WS55↔WS75", frozenset(("WS55", "WS75")) in pair,
+            [(c["a"], c["b"], round(c["dh"], 3)) for c in cf[:6]])
+        chk("近邻高程冲突数量收敛（不含字母后缀井室点）", 0 < len(cf) <= 15, len(cf))
+        fs = rules.check_all({"shp": shp, "files": files, "mdb": mdb, "flow": fl,
+                              "rep": None, "checks": [], "check_reports": [],
+                              "cert_text": {}, "cert_fields": [], "cert_meta": {},
+                              "cert_dates": [], "licence": None, "ocr": {},
+                              "rtk": {"recs": [], "summary": {}, "keys": set()},
+                              "rtk_dates": None, "rtk_dates_all": [], "pro_times": [],
+                              "all_rtk": [], "all_checks": [], "base": os.path.basename}, quiet)
+        chk("规则层输出近邻高程冲突 B 级项",
+            any(x["level"] == "B" and "重复编号" in x["title"] for x in fs))
+    return summary()
+
+
+def summary():
+    print("\n通过 %d 项，失败 %d 项" % (len(PASS), len(FAIL)))
+    if FAIL:
+        print("失败：" + "、".join(FAIL))
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

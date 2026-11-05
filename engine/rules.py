@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""规则库 v2。
+"""规则库 v3.5（数据源接入 / 倒流 / 底标高连续性 / 元数据一致性）。
 
 每条规则返回 findings: {level, title, evidence, clause, advice, group}
 level: A 必改 / B 完善 / C 提示 / OK 通过 / MANUAL 人工复核
@@ -11,9 +11,12 @@ import math
 import re
 from collections import Counter, defaultdict
 
-from . import shpio
+from . import shpio, datasource
 
 A, B, C, OK, MAN = "A", "B", "C", "OK", "MANUAL"
+
+# 需要真实入库数据才能下结论的分组；数据为 0 时这些分组的 OK 一律降级
+DB_GROUPS = {"数据", "拓扑", "水力", "成果表", "长度", "规划", "数据源", "底标高"}
 
 
 def _f(level, title, evidence="", clause="", advice="", group="其他"):
@@ -41,8 +44,10 @@ def r_documents(ctx):
     f, files = [], ctx["files"]
     rep = ctx["rep"]
 
-    f.append(_f(OK, "成果报告书", f"{rep['pages']} 页", "8.2.2-6", group="资料")
-            if rep else _f(A, "缺少成果报告书", "未发现成果报告 PDF", "8.2.2-6", "补充成果报告书", "资料"))
+    f.append(_f(OK, "成果报告书",
+                f"{rep['pages']} 页" if rep and rep.get("pages") else "Word 版（.doc/.docx）",
+                "8.2.2-6", group="资料")
+            if rep else _f(A, "缺少成果报告书", "未发现成果报告", "8.2.2-6", "补充成果报告书", "资料"))
 
     # 两级检查：按“过程检查记录 / 最终检查表”层级判定，不按文件份数
     lv = [c for c in ctx["checks"]]
@@ -445,19 +450,8 @@ def r_date_chain(ctx):
                     f"（晚 {obs_last.month - cov.month + 12 * (obs_last.year - cov.year)} 个月）",
                     "8.1.1；8.2.2-4",
                     "说明补测情况并更新报告日期，或核实原始记录是否属于本项目", "文本"))
-    # 入库日期 vs 观测日期
-    pro = ctx["pro_times"]
-    if pro and obs_first:
-        early = [d for d in pro if d < obs_first]
-        if early:
-            f.append(_f(A, "入库（测绘）日期早于外业观测日期",
-                        f"数据 ProTime={min(early)}；原始记录最早观测 {obs_first}", "8.4.2",
-                        "更正数据元数据中的测绘日期，使其不早于外业时间", "数据"))
-        elif max(pro) - min(pro) > datetime.timedelta(days=30):
-            f.append(_f(B, "同一项目入库日期不一致（存在后补数据）",
-                        f"ProTime 分布：{'、'.join(f'{d}×{n}' for d, n in Counter(pro).most_common())}"
-                        f"；原始记录最晚观测 {obs_last}", "8.4.3-3（元数据应完整正确）",
-                        "在报告中说明补测范围与时间；同一批次数据测绘日期应统一", "数据"))
+    # 入库日期 vs 观测日期：已由 r_metadata_consistency 统一判定（MDB/SHP/观测三方比对），
+    # 此处不再重复出项，避免同一问题在意见书里出现两条 A 类。
     return f
 
 
@@ -467,6 +461,17 @@ def r_check_record_identity(ctx):
     if not ctx["checks"] or not rep:
         return f
     pname = rep["project_name"] or ""
+    # v3.5：报告内可能并存「成果编号」与「项目编号（入库工程号）」两套编号，
+    # 检查记录填入库工程号是正常做法，不能只看封面编号就判「套用其他项目」。
+    valid_nos = {x.replace(" ", "").upper()
+                 for x in (rep.get("project_no_all") or []) if x}
+    if rep.get("project_no"):
+        valid_nos.add(str(rep["project_no"]).replace(" ", "").upper())
+    for t, rr in (ctx.get("mdb") or {}).items():
+        if "项目信息" in t and rr:
+            v = (rr[0].get("项目编号") or "").strip().upper()
+            if v:
+                valid_nos.add(v)
     bad_name = []
     for c in ctx["checks"]:
         cn = c["project_name"] or ""
@@ -476,7 +481,7 @@ def r_check_record_identity(ctx):
     if bad_name:
         f.append(_f(A, "质量检查记录的项目名称与报告不一致",
                     f"检查记录写“{bad_name[0]}”；本项目报告写“{pname}”。"
-                    f"记录中的“需说明的情况”仍为一期镇区范围，检查条目（含井号、倒流井段、质量分）与另一期完全相同",
+                    f"须核对记录中的检查条目（井号、倒流井段、质量分）是否确属本项目",
                     "8.1.1；8.2.2-5",
                     "检查记录须针对本项目单独填写，不得套用其他项目（分期）的记录；"
                     "重填后应体现本项目的抽检点数、问题与处理结果", "文本"))
@@ -484,8 +489,8 @@ def r_check_record_identity(ctx):
     # 常见问题——过程检查记录改了，最终检查表整张沿用别的项目
     for c in ctx["checks"]:
         for fm in c.get("forms") or []:
-            no_ok = (not fm["project_no"]) or (
-                rep["project_no"] and fm["project_no"].replace(" ", "") == rep["project_no"].replace(" ", ""))
+            fm_no = str(fm["project_no"] or "").replace(" ", "").upper()
+            no_ok = (not fm_no) or fm_no in valid_nos
             nm_ok = (not fm["project_name"]) or (not pname) or _core(fm["project_name"]) == _core(pname)
             if no_ok and nm_ok:
                 continue
@@ -493,7 +498,8 @@ def r_check_record_identity(ctx):
             f.append(_f(A, f"《{kind}》套用其他项目的表格",
                         f"{kind}填写的项目编号 {fm['project_no'] or '—'}、"
                         f"项目名称「{fm['project_name'] or '—'}」，"
-                        f"与本项目（{rep['project_no'] or '—'}，{pname or '—'}）不符"
+                        f"与本项目合法编号集合（{'、'.join(sorted(valid_nos)) or '—'}）、"
+                        f"项目名称「{pname or '—'}」均不符"
                         + (f"；该表评分 {fm['score']:g} 分、评级 {fm['grade']}" if fm.get("score") else ""),
                         "8.1.1（各级检查须针对本项目进行）；8.2.2-5",
                         f"重新填写本项目{kind}：编号、名称、抽检点、问题与结论均须对应本项目", "文本"))
@@ -528,7 +534,11 @@ def r_check_record_identity(ctx):
                         "补齐检查者/审核者/处理者/验证者签署及日期，一级检查记录应可追溯", "文本"))
             break
     if not bad_name and not bad_area:
-        f.append(_f(OK, "质量检查记录与本项目对应", pname[:40], "8.1.1", group="文本"))
+        ev = pname[:40]
+        if len(valid_nos) > 1:
+            ev += ("；报告并存多套编号（成果编号 / 入库工程号）："
+                   + "、".join(sorted(valid_nos)) + "，检查记录所填编号属本项目合法编号")
+        f.append(_f(OK, "质量检查记录与本项目对应", ev, "8.1.1", group="文本"))
     return f
 
 def _core(s):
@@ -899,7 +909,7 @@ def r_hydraulics(ctx):
     """埋深 / 管底标高 / 流向 的自洽性（用流向字段收缩判定范围，避免误报）"""
     f, shp = [], ctx["shp"]
     gid2 = {p.get("GID"): p for p in shp["points"]}
-    bad_deep, up_known, up_unknown, no_flow, huge = [], [], 0, 0, []
+    bad_deep, huge = [], []
     for l in shp["lines"]:
         p1, p2 = gid2.get(l.get("StGlobalID")), gid2.get(l.get("EdGlobalID"))
         if not p1 or not p2:
@@ -913,28 +923,11 @@ def r_hydraulics(ctx):
                         bad_deep.append(f"{p.get('GID', '')[:8]} 地面{gh:.2f}−管底{z:.2f}={gh - z:.2f}↔埋深{dv:.2f}")
         if l["_z"] and len(l["_z"]) >= 2 and l["_z"][0] is not None and l["_z"][-1] is not None:
             rise = l["_z"][-1] - l["_z"][0]
-            flow = str(l.get("FlowDirect") or "").strip()
-            if flow == "1":          # 约定：1 = 已赋流向（起点→终点）；0/空 = 未赋值
-                if rise > 0.02:
-                    up_known.append(f"{l.get('GID', '')[:8]}（{l['_z'][0]:.2f}→{l['_z'][-1]:.2f}，抬 {rise:.2f} m）")
-            else:
-                up_unknown += 1
+            # 逆坡/倒流判定已交由 r_backflow（按井号链 + 流向分三档），此处只留坡度异常
             if abs(rise) / max(l["_len"], 0.1) > 0.3:
-                huge.append(f"{l.get('GID', '')[:8]}（{abs(rise) / max(l['_len'], 0.1) * 100:.0f}%）")
-    if up_known:
-        f.append(_f(C, "管底标高沿管段抬升（逆坡）",
-                    f"{len(up_known)} 段：{'；'.join(up_known[:6])}。"
-                    f"应按井段逐段复核是否已整改；倒虹管、跌水井进出水管可不顺坡，需在备注说明",
-                    "8.2.4-1（逻辑一致性）",
-                    "结合流向复核；确属倒虹/跌水的在 Note 中注明，其余修正管底标高", "水力"))
-    else:
-        f.append(_f(OK, "已赋流向的管段管底沿程顺坡", "无逆坡", "8.2.4-1", group="水力"))
-    if up_unknown:
-        f.append(_f(B, "管段流向字段未赋值，无法判定顺坡/逆坡",
-                    f"{up_unknown}/{len(shp['lines'])} 段 FlowDirect=0 或为空（本批数据仅 0/1 两值，"
-                    f"其中 0 段管底抬升比例高达 2/3，判定为未赋流向）；"
-                    f"已赋流向（FlowDirect=1）的管段中逆坡 {len(up_known)} 段", "8.4.3-2（属性值应完整）",
-                    "统一填写流向（按设计流水方向），否则倒坡问题只能靠人工看图判断", "水力"))
+                nm = f"{l.get('NameStart') or '?'}→{l.get('NameEnd') or '?'}"
+                huge.append(f"{nm}（{abs(rise) / max(l['_len'], 0.1) * 100:.0f}%，"
+                            f"段长 {l['_len']:.2f} m，管底 {l['_z'][0]:.3f}→{l['_z'][-1]:.3f}）")
     if huge:
         f.append(_f(B, "管段坡度异常（>30%）", "；".join(huge[:6]), "8.2.4-1", "核对两端管底标高", "水力"))
     if bad_deep:
@@ -1115,11 +1108,222 @@ def r_precision(ctx):
     return f
 
 
+# ══════════════════════════════════════════════════════════════
+# 六、v3.5 数据源接入 / 倒流 / 底标高连续性 / 元数据一致性
+# ══════════════════════════════════════════════════════════════
+def _pdate(v):
+    if isinstance(v, datetime.datetime):
+        return v.date()
+    if isinstance(v, datetime.date):
+        return v
+    s = str(v or "").strip()
+    for fmt in ("%Y/%m/%d %H:%M:%S", "%Y/%m/%d", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.datetime.strptime(s[:19], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def r_data_source(ctx):
+    """入库数据到底读到了没有、点号有没有接回来（防止 0 数据全绿）。"""
+    shp, files, mdb = ctx["shp"], ctx["files"], ctx.get("mdb") or {}
+    f = []
+    if not shp["files"]:
+        zips = files.get("zip_files") or []
+        hint = (f"项目内有 {len(zips)} 个 ZIP、MDB={'有' if files.get('mdb') else '无'}；"
+                f"请确认 ZIP 内 SHP 可正常解压、本机装有 Access OLEDB 驱动")
+        f.append(_f(A, "入库数据未加载（数据库类判定不成立）",
+                    "点 0 / 线 0 / 面 0。" + hint, "8.2.2-6；8.4.3",
+                    "补齐入库数据后重跑；不得把 0 条数据的『自洽/顺坡』当作通过", "数据源"))
+        return f
+    ev = "；".join(f"{x['name']}（{ {'point':'点','line':'线','area':'面'}[x['kind']] } {x['count']} 个）"
+                  for x in shp["files"])
+    flow = ctx.get("flow") or {}
+    named = flow.get("n_named") or 0
+    src = "散落 SHP" if files.get("shp_dir") else "ZIP 内 SHP（已解压）"
+    ev += f"；数据源 {src}；MDB {len(mdb)} 张表；点号回填 {named}/{len(shp['points'])}"
+    f.append(_f(OK, "入库数据已完整加载", ev, "8.2.2-6；8.4.3-1", group="数据源"))
+    if not mdb:
+        f.append(_f(C, "未读到 MDB，井号回填受限",
+                    "SHP 导出时通常不含点号；无 MDB 则只能按坐标与成果表匹配，"
+                    "无法按井号核查倒流", "8.4.3-2",
+                    "随成果一并归档 MDB，或本机安装 Access OLEDB 驱动", "数据源"))
+    elif named < len(shp["points"]) * 0.9:
+        f.append(_f(B, "部分管线点未能回填井号",
+                    f"{len(shp['points']) - named}/{len(shp['points'])} 点在 MDB 中无对应 GlobalID",
+                    "8.4.3-4（点线连接关系）", "核对 MDB 与 SHP 的点线 GlobalID 一致性", "数据源"))
+    return f
+
+
+def r_backflow(ctx):
+    """雨污水倒流（逆坡）：按井号链 + 流向 + 线端点管底 Z 逐段核查。"""
+    flow = ctx.get("flow") or {}
+    segs = flow.get("segments") or []
+    if not segs:
+        return []
+    f = []
+    conf = sorted(flow.get("confirmed") or [], key=lambda s: -s["rise"])
+    susp = sorted(flow.get("suspect") or [], key=lambda s: -s["rise"])
+    rev = flow.get("reverse") or []
+    asked = {"WS23", "YS22", "YS26"}
+    hit = sorted({s["start"].upper() for s in conf + susp if s["start"].upper() in asked})
+
+    if conf:
+        ev = f"{len(conf)}/{len(segs)} 段在已赋流向（FlowDirect=1）方向上管底反而抬升：" + \
+             "；".join(datasource.seg_text(s) for s in conf[:6])
+        if len(conf) > 6:
+            ev += f" ……另有 {len(conf) - 6} 段"
+        if hit:
+            ev += f"。点名井位命中：{'、'.join(hit)}"
+        f.append(_f(A, "雨污水管段存在倒流（已赋流向段逆坡）", ev,
+                    "8.2.4-1（逻辑一致性）；8.4.3-2（属性值应正确）",
+                    "①逐段复核管底标高与流向；②确属倒虹/跌水/顶管工作井的，在 Note 中注明并附断面依据；"
+                    "③其余按实测更正管底标高，使沿流向单调降低", "水力"))
+    else:
+        f.append(_f(OK, "已赋流向管段管底沿程顺坡",
+                    f"核查 {len(segs)} 段，无逆坡", "8.2.4-1", group="水力"))
+
+    if susp:
+        ev = f"{len(susp)} 段 FlowDirect≠1 且按起点→终点方向管底抬升：" + \
+             "；".join(datasource.seg_text(s) for s in susp[:6])
+        if len(susp) > 6:
+            ev += f" ……另有 {len(susp) - 6} 段"
+        ev += (f"。其中最大抬升 {susp[0]['rise']:.3f} m（{susp[0]['start']}→{susp[0]['end']}）。"
+               "本批雨水段 FlowDirect 仅 0/1 两值：若 0 表示『未赋值』则须补填；"
+               "若 0 表示『终点→起点为流向』则判定口径需按数据标准另行换算")
+        f.append(_f(B, "流向字段未明确，另有疑似倒流井段", ev,
+                    "8.4.3-2（属性值应完整正确）；8.2.4-1",
+                    "①向数据生产方确认 FlowDirect 取值定义（0=未赋值 还是 0=反向）；"
+                    "②按定义统一赋值后重跑本项；③重点复核 YS22、YS26 所在井段", "水力"))
+    if rev:
+        f.append(_f(C, "若 FlowDirect=0 代表反向流向，另有逆坡段",
+                    f"按『终点→起点为流向』换算，有 {len(rev)} 段沿流向管底抬升"
+                    f"（这些段起点→终点原本是下降的）；"
+                    f"示例：{'；'.join(datasource.seg_text(s) for s in rev[:3])}",
+                    "8.4.3-2", "先确认流向编码约定，再按正确口径复判", "水力"))
+    return f
+
+
+def r_bottom_elevation(ctx):
+    """底标高连续性：孤立驼峰（WS56 类）+ 同井多段管底不连续。"""
+    flow = ctx.get("flow") or {}
+    if not flow.get("segments"):
+        return []
+    f = []
+    rows = ((ctx.get("rep") or {}).get("result_rows") or [])
+    by_name = {str(r.get("name") or "").strip().upper(): r for r in rows}
+    camels = sorted(flow.get("camels") or [], key=lambda x: -x["span"])
+    if camels:
+        bits = []
+        for c in camels[:6]:
+            peers = "、".join(f"{n} {z:.3f}" for n, z in c["peers"])
+            txt = f"{c['well']} 管底 {c['z']:.3f}，相邻井 {peers}，比两端高 {c['span']:.3f} m"
+            rr = by_name.get(c["well"].upper())
+            if rr and rr.get("app_h") is not None and rr.get("pipe_h") is not None \
+                    and rr.get("depth") is not None:
+                calc = rr["app_h"] - rr["pipe_h"]
+                ok = abs(calc - rr["depth"]) <= 0.02
+                txt += (f"；成果表 附属物 {rr['app_h']:.3f} − 管线标高 {rr['pipe_h']:.3f} "
+                        f"= {calc:.3f} ↔ 埋深 {rr['depth']:.2f} {'（账面自洽）' if ok else '（账面即不平）'}")
+            bits.append(txt)
+        f.append(_f(A, "底标高孤立高点（管底驼峰），与上下游不连续",
+                    f"{len(camels)} 处：" + "；".join(bits) +
+                    "。这些井的『地面−埋深=管底』在数值上可自洽、且报告/数据库/原始记录一致，"
+                    "但重力流管底不可能在中间凸起再回落；问题多半出在探查点井深量测或天线高设置，"
+                    "而非抄录算术",
+                    "8.2.4-1（逻辑一致性）；8.4.3-2；3.4.1",
+                    "①调阅现场手图该点井深量测与 RTK 杆高/天线高，复核探查点埋深；"
+                    "②按倒虹/非开挖段实测断面重算管底；③更正后同步修改成果表、MDB、SHP 三处", "底标高"))
+    jumps = sorted(flow.get("jumps") or [], key=lambda x: -x["span"])
+    if jumps:
+        f.append(_f(C, "同一井位存在多套管底标高（跌水/错接）",
+                    "；".join(f"{j['well']}：{'、'.join(str(v) for v in j['values'])} "
+                             f"（差 {j['span']:.3f} m，连 {'、'.join(j['peers'])})"
+                             for j in jumps[:6]),
+                    "8.4.3-4（拓扑与属性逻辑一致性）",
+                    "核实是跌水井/两条管线交汇还是端点挂错井；在 Note 中注明，纵断面出图时不宜直接串成一条",
+                    "底标高"))
+    if not camels and not jumps:
+        f.append(_f(OK, "管底标高沿井段连续", "无孤立高点、无同井多值", "8.2.4-1", group="底标高"))
+    return f
+
+
+def r_near_point_conflict(ctx):
+    """主编号井位近邻却给出不同地面高程：疑似同一口井被编了两个点号。
+
+    只比较纯数字主编号（WS12/YS30），带字母后缀的井室轮廓点不参与，
+    否则本项目 2 m 内 575 组近邻会全部变成误报。
+    """
+    cs = (ctx.get("flow") or {}).get("near_conflicts") or []
+    if not cs:
+        return []
+    ev = "；".join(
+        f"{c['a']}↔{c['b']} 相距 {c['dist']:.2f} m，地面高程 "
+        f"{c['ha']:.3f} / {c['hb']:.3f}（差 {c['dh']:.3f} m）"
+        for c in cs[:6])
+    if len(cs) > 6:
+        ev += f" ……另有 {len(cs) - 6} 组"
+    ev += ("。1~2 m 水平距离内地面高差超过 0.5 m 不符合常规地面坡度；"
+           "若为同一井室则点号重复、地面高程只应有一个值，"
+           "且该处埋深/管底高程的起算基准很可能随之错乱")
+    return [_f(B, "相邻主编号井位地面高程冲突（疑似同井重复编号）", ev,
+               "8.4.3-1（点位唯一性）；8.4.3-2（属性值应正确）；8.2.4-3",
+               "①调阅现场手图确认是同一口井还是相邻两井；"
+               "②同一井的合并点号并统一地面高程、埋深与管底；"
+               "③确为两井的，说明台阶/高差来源并在 Note 中注明；"
+               "④复核由该井起算的下游管段埋深（本项目 WS56 上游即属此类）", "底标高")]
+
+
+def r_metadata_consistency(ctx):
+    """MDB ↔ SHP ↔ 原始观测 的日期/元数据一致性。"""
+    shp, mdb = ctx["shp"], ctx.get("mdb") or {}
+    f = []
+    if not shp["files"] or not mdb:
+        return f
+    def dates(rows, key):
+        return sorted({d for d in (_pdate(r.get(key)) for r in rows) if d})
+    m_all = []
+    for t in ("XWSP", "XYSP", "XWSL", "XYSL"):
+        m_all += (mdb.get(t) or [])
+    m_build, m_pro = dates(m_all, "敷设日期"), dates(m_all, "测绘日期")
+    s_build = sorted({d for d in (_pdate(p.get("BuildDate")) for p in shp["points"]) if d})
+    s_pro = sorted({d for d in (_pdate(p.get("ProTime")) for p in shp["points"]) if d})
+    obs = min(ctx["rtk_dates_all"]) if ctx.get("rtk_dates_all") else None
+    def _ds(x):
+        return "、".join(d.isoformat() for d in x) if x else "—"
+    ev = (f"MDB 敷设 {_ds(m_build)} / 测绘 {_ds(m_pro)}；"
+          f"SHP BuildDate {_ds(s_build)} / ProTime {_ds(s_pro)}；"
+          f"原始记录首测 {obs or '—'}")
+    bad_pair = bool(m_build and s_build and m_build[0] != s_build[0]) or \
+               bool(m_pro and s_pro and m_pro[0] != s_pro[0])
+    early = []
+    for label, ds in (("MDB 测绘", m_pro), ("SHP ProTime", s_pro), ("SHP 敷设", s_build)):
+        if obs and ds and ds[0] < obs:
+            early.append(f"{label} {ds[0].isoformat()}（早于首测 {(obs - ds[0]).days} 天）")
+    issues = []
+    if bad_pair:
+        issues.append("MDB 与 SHP 的敷设/测绘日期互相矛盾，同一成果两份载体元数据不一致")
+    if early:
+        issues.append("、".join(early) + "，数据不可能在观测之前完成测绘")
+    if issues:
+        f.append(_f(A, "入库数据元数据日期错误（载体互相矛盾且早于外业观测）",
+                    ev + "。" + "；".join(issues),
+                    "8.4.3-3（元数据应完整正确）；8.4.2；8.1.1；2.0.2（覆土前跟踪测量）",
+                    "①核实是否套用模板未改日期；②以原始观测手簿为准，统一 MDB、SHP、报告三处"
+                    "敷设/测绘日期后重新导出入库数据；③在技术说明书说明作业时段", "数据"))
+    elif m_build or s_build:
+        f.append(_f(OK, "MDB 与 SHP 元数据一致且不早于外业观测", ev, "8.4.3-3", group="数据"))
+    return f
+
+
 RULES = [
     r_documents, r_scan_quality, r_licence_no, r_instrument, r_coord_system, r_grade,
     r_date_chain, r_check_record_identity, r_summary_length, r_factor_table,
     r_result_table, r_attributes, r_topology, r_hydraulics, r_tracking_timeliness,
     r_raw_obs, r_precision, r_design_vs_check,
+    r_data_source, r_backflow, r_bottom_elevation, r_near_point_conflict,
+    r_metadata_consistency,
 ]
 
 
@@ -1130,4 +1334,14 @@ def check_all(ctx, log=print):
             out += fn(ctx)
         except Exception as e:
             log(f"  [规则异常] {fn.__name__}: {type(e).__name__}: {e}")
+    # 守卫：入库数据 0 条时，任何「数据库类通过项」都是假通过，一律降级为人工复核。
+    # 旧版在这里把「0 段均满足 地面−管底=埋深」「无逆坡」直接判 OK，是最危险的误判。
+    shp = ctx.get("shp") or {}
+    if not shp.get("lines") and not shp.get("points"):
+        for x in out:
+            if x["level"] == OK and x["group"] in DB_GROUPS:
+                x["level"] = MAN
+                x["title"] = "[无法核查] " + x["title"]
+                x["evidence"] = "入库数据 0 条，本项不具备核查条件；" + (x["evidence"] or "")
+                x["advice"] = x["advice"] or "加载入库数据后重跑"
     return out

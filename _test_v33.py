@@ -9,8 +9,17 @@ import tkinter as tk  # noqa: E402
 from engine import geom, shpio  # noqa: E402
 import engine.profile as P  # noqa: E402
 
-D = r'C:\Users\a\Desktop\项目管线质检\待检查项目'
+HERE = os.path.dirname(os.path.abspath(__file__))
+D = os.environ.get('QC_TEST_ROOT') or r'C:\Users\a\Desktop\项目管线质检\待检查项目'
 FAIL = []
+
+
+def target():
+    """优先命令行参数，其次历史测试目录，最后回退到源码所在项目。"""
+    if len(sys.argv) > 1:
+        return sys.argv[1]
+    p = os.path.join(D, '嘉唐公路（树屏路-绿意路）改扩建工程')
+    return p if os.path.isdir(p) else os.path.dirname(HERE)
 
 
 def chk(cond, msg):
@@ -26,7 +35,7 @@ def load(p):
 
 
 def main():
-    jt = os.path.join(D, '嘉唐公路（树屏路-绿意路）改扩建工程')
+    jt = target()
     s, pm = load(jt)
     r = tk.Tk()
     r.geometry('1200x760+2400+2400')

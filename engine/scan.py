@@ -51,6 +51,34 @@ def md5(path, limit=None):
     return h.hexdigest()
 
 
+# 非成果目录：构建产物 / 缓存 / 依赖目录不参与资料分类，也不作为项目候选。
+# 典型污染：把 PyInstaller 的 build/.../warn-*.txt 当成外业观测记录（v3.5 修复）。
+_SKIP_DIRS = {"build", "dist", "__pycache__", ".git", ".venv", "venv",
+              "node_modules", "site-packages", "_work", "test", "tests"}
+
+
+def _is_raw_obs(path):
+    """内容校验：只有确实能解析成批 RTK 点的 txt/csv 才算原始观测记录。
+
+    光看扩展名会把 requirements.txt、PyInstaller warn-*.txt、纵断面测试 csv、
+    OCR 缓存文本等一并收进 raw_obs，进而污染观测日期链与「资料齐备」判定。
+    """
+    try:
+        from . import rtki
+        recs = rtki.load(path)
+    except Exception:  # noqa: BLE001
+        return False
+    if len(recs) < 5:
+        return False
+    has_dt = sum(1 for r in recs if r.get("dt"))
+    plausible = sum(1 for r in recs
+                    if max(abs(r.get("north") or 0), abs(r.get("east") or 0)) > 1000)
+    if has_dt:
+        return has_dt >= max(1, len(recs) // 10)
+    # 没有时间列的导出格式：至少要求坐标量级像测量坐标，而不是里程/剖面数值
+    return plausible >= len(recs) * 0.8
+
+
 def is_report(path):
     low = path.lower()
     base = os.path.basename(path)
@@ -89,13 +117,18 @@ def classify(project_dir):
     info = {
         "dir": project_dir, "report": None, "check_records": [], "check_report": [],
         "certs": [], "sketch": [], "maps": [], "survey": [], "raw_obs": [],
-        "mdb": None, "shp_dir": None, "shp_files": [], "design": [], "licence": [],
+        "mdb": None, "shp_dir": None, "shp_files": [], "zip_files": [],
+        "design": [], "licence": [],
         "photos": 0, "all_pdf": [], "word_reports": [], "extra_xls": [],
     }
-    for dirpath, _, files in os.walk(project_dir):
+    for dirpath, dirnames, files in os.walk(project_dir):
+        dirnames[:] = [d for d in dirnames
+                       if not d.startswith("_") and d.lower() not in _SKIP_DIRS]
         if os.path.basename(dirpath).startswith("_"):
             continue
         for f in files:
+            if f.startswith(("~$", "_")):   # 临时文件 / 工具自测产物
+                continue
             p = os.path.join(dirpath, f)
             low = f.lower()
             if low.endswith(".pdf"):
@@ -128,6 +161,9 @@ def classify(project_dir):
                     info["licence"].append(p)
             elif low.endswith(".mdb"):
                 info["mdb"] = p
+            elif low.endswith(".zip"):
+                # 上海 GXGC 交付常把 5 个 SHP 打包在 zip 里；交给 datasource 解压
+                info["zip_files"].append(p)
             elif low.endswith(".shp"):
                 info["shp_files"].append(p)
                 info["shp_dir"] = dirpath
@@ -136,7 +172,7 @@ def classify(project_dir):
             elif low.endswith((".txt", ".csv")):
                 if "长度对比" in f or "统计" in f:
                     info.setdefault("extra_xls", []).append(p)
-                else:
+                elif _is_raw_obs(p):
                     info["raw_obs"].append(p)
             elif low.endswith((".jpg", ".jpeg", ".png")):
                 info["photos"] += 1
@@ -197,7 +233,9 @@ def find_projects(root):
     """返回 [(项目目录, 成果报告PDF)]"""
     out = []
     for dirpath, dirnames, files in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in ("规范", "__pycache__", "_work") and not d.startswith("_")]
+        dirnames[:] = [d for d in dirnames
+                       if d != "规范" and not d.startswith("_")
+                       and d.lower() not in _SKIP_DIRS]
         rep = None
         cands = [f for f in files
                  if f.lower().endswith((".pdf", ".doc", ".docx")) and not f.startswith("~$")]

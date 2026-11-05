@@ -1240,8 +1240,9 @@ def selftest(path, logfile):
         w(f"[2] pymupdf：{sys.modules.get('pymupdf', None) and 'ok'}")
         w(f"[3] 待检查目录：{path}")
         outdir = os.path.join(tempfile.gettempdir(), "_质检自检输出")
-        files = cli.run(path, outdir, {"enabled": True, "dpi": 200, "cert_pages": 2,
-                                       "check_pages": 2, "report_pages": 1})
+        # 与正式检查使用同一套 OCR 参数：页数压到 2 页会漏识别证书有效期与
+        # 第二级检查记录，自检结论会凭空多出「缺一级检查记录」等误判。
+        files = cli.run(path, outdir, dict(cli.DEFAULT_OCR))
         w(f"[4] 生成文件 {len(files)} 个：")
         for f in files:
             w("     " + f + ("  ✓" if os.path.exists(f) else "  ✗"))
