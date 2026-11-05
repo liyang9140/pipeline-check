@@ -155,6 +155,14 @@ def main():
                             break
                         j += 1
             chk("WS56 驼峰已注记", any("WS56" in t for t in texts))
+            # 轴系互换：CAD_x=测量Y（东）、CAD_y=测量X（北）
+            _p56 = next(p for p in shp["points"]
+                        if (p.get("Name") or "").strip().upper() == "WS56")
+            _c56 = dxfexp._name2xy(shp["points"])["WS56"]
+            chk("DXF 坐标轴系互换（x=测量Y东，y=测量X北）",
+                abs(_c56[0] - float(_p56["Y"])) < 0.01
+                and abs(_c56[1] - float(_p56["X"])) < 0.01,
+                f"CAD{_c56} vs 测量X{_p56.get('X')} Y{_p56.get('Y')}")
             chk("WS23 倒流段已注记", any("WS23" in t for t in texts))
             chk("注记无 GBK 乱码问号", not any("?" in t for t in texts))
             chk("DXF 版本与码页", "AC1009" in raw and "ANSI_936" in raw)

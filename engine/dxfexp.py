@@ -45,13 +45,17 @@ def _g(v):
 
 
 def _name2xy(pts):
-    """点号 → (X, Y)；同一井名取首个带坐标的点。"""
+    """点号 → CAD 坐标 (x, y)。
+
+    测量坐标 X=北、Y=东，CAD 图面 x=东、y=北，因此这里做轴系互换：
+    CAD_x = 测量 Y（东），CAD_y = 测量 X（北）。同一井名取首个带坐标的点。
+    """
     m = {}
     for p in pts:
         nm = (p.get("Name") or "").strip().upper()
-        x, y = _g(p.get("X")), _g(p.get("Y"))
-        if nm and x is not None and y is not None:
-            m.setdefault(nm, (x, y))
+        nx, ey = _g(p.get("X")), _g(p.get("Y"))
+        if nm and nx is not None and ey is not None:
+            m.setdefault(nm, (ey, nx))
     return m
 
 
@@ -132,16 +136,16 @@ class _Doc:
             f.write("\n".join(out))
 
 
-def export_problem_layers(shp, flow, path, text_h=2.0, log=print):
+def export_problem_layers(shp, flow, path, text_h=1.2, log=print):
     """把 flow_analysis 的问题清单画到 DXF。返回 {图层名: 图元数}。"""
     xy = _name2xy(shp.get("points") or [])
     if not xy:
         raise ValueError("入库点没有坐标（X/Y），无法定位井位")
     doc = _Doc()
     stat = {}
-    lead_len = max(text_h * 5.0, 3.0)      # 拉线长度
-    gap = text_h * 0.35                    # 注记行距
-    r_mark = max(text_h * 0.5, 0.3)        # 井位标记半径
+    lead_len = max(text_h * 8.0, 4.0)      # 拉线长度（字变小后相对拉长，留出注记空间）
+    gap = text_h * 1.8                     # 注记行距（字高 1.8 倍，行间留白充足）
+    r_mark = max(text_h * 0.6, 0.25)       # 井位标记半径
 
     def annotate(layer, grade, anchor, lines, k=0):
         """井位/中点 → 拉线 + 多行注记。k 用于轮换放射方向。"""

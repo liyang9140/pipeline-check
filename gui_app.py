@@ -112,8 +112,8 @@ class App:
                                   command=self.export_dxf)
         self.btn_dxf.pack(side="left", padx=(8, 0))
         ttk.Label(bar, text="字高", font=FONT_S).pack(side="left", padx=(4, 1))
-        self.var_dxfh = tk.StringVar(value="2.0")
-        ttk.Spinbox(bar, from_=0.5, to=20.0, increment=0.5, width=4,
+        self.var_dxfh = tk.StringVar(value="1.2")
+        ttk.Spinbox(bar, from_=0.5, to=20.0, increment=0.2, width=4,
                     textvariable=self.var_dxfh, font=FONT_S).pack(side="left")
         self.btn_folder = ttk.Button(bar, text="输出目录", width=9, state="disabled",
                                      command=self.open_folder)

@@ -272,7 +272,7 @@ def run(root, out_dir=None, ocr_opt=None):
             from . import dxfexp as dxfmod
         except ImportError:  # 直接运行 cli.py：此时 sys.path 里是父目录
             from engine import dxfexp as dxfmod  # type: ignore
-        texth = _f((ocr_opt or {}).get("dxf_texth")) or 2.0
+        texth = _f((ocr_opt or {}).get("dxf_texth")) or 1.2
         for ctx, findings in results:
             try:
                 p = dxfmod.default_path(ctx["dir"], out_dir)
@@ -306,8 +306,8 @@ def main():
     ap.add_argument("--cert-pages", type=int, default=6, help="证书最多识别页数")
     ap.add_argument("--check-pages", type=int, default=3, help="检查记录最多识别页数")
     ap.add_argument("--no-dxf", action="store_true", help="不导出问题图层 DXF")
-    ap.add_argument("--dxf-texth", type=float, default=2.0,
-                    help="DXF 注记字高（图面单位米，默认 2.0）")
+    ap.add_argument("--dxf-texth", type=float, default=1.2,
+                    help="DXF 注记字高（图面单位米，默认 1.2）")
     ap.add_argument("-v", "--verbose", action="store_true", help="逐页显示识别进度")
     a = ap.parse_args()
     opt = {"enabled": not a.no_ocr, "dpi": a.dpi, "cert_pages": a.cert_pages,
