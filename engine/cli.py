@@ -5,6 +5,13 @@ import datetime
 import os
 import sys
 
+
+def _f(v, d=None):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return d
+
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from engine import (docs, ocr as ocrmod, rep as repmod, rules, rtki,
@@ -259,6 +266,21 @@ def run(root, out_dir=None, ocr_opt=None):
     files_out.append(p)
     log(f"  → {p}")
 
+    # v3.6：问题图层 DXF —— 五类空间问题分层 + 拉线注记，CAD 里一眼定位
+    if (ocr_opt or {}).get("dxf", True):
+        try:
+            from . import dxfexp as dxfmod
+        except ImportError:  # 直接运行 cli.py：此时 sys.path 里是父目录
+            from engine import dxfexp as dxfmod  # type: ignore
+        texth = _f((ocr_opt or {}).get("dxf_texth")) or 2.0
+        for ctx, findings in results:
+            try:
+                p = dxfmod.default_path(ctx["dir"], out_dir)
+                dxfmod.export_problem_layers(ctx["shp"], ctx["flow"], p, text_h=texth, log=log)
+                files_out.append(p)
+            except Exception as e:  # noqa: BLE001
+                log(f"  [DXF 导出失败] {os.path.basename(ctx['dir'])}: {e}")
+
     # Word 版（失败不影响 HTML 结果）
     if (ocr_opt or {}).get("word", True):
         try:
@@ -283,10 +305,14 @@ def main():
     ap.add_argument("--dpi", type=int, default=300, help="扫描件识别渲染分辨率（默认 300）")
     ap.add_argument("--cert-pages", type=int, default=6, help="证书最多识别页数")
     ap.add_argument("--check-pages", type=int, default=3, help="检查记录最多识别页数")
+    ap.add_argument("--no-dxf", action="store_true", help="不导出问题图层 DXF")
+    ap.add_argument("--dxf-texth", type=float, default=2.0,
+                    help="DXF 注记字高（图面单位米，默认 2.0）")
     ap.add_argument("-v", "--verbose", action="store_true", help="逐页显示识别进度")
     a = ap.parse_args()
     opt = {"enabled": not a.no_ocr, "dpi": a.dpi, "cert_pages": a.cert_pages,
-           "check_pages": a.check_pages, "verbose": a.verbose}
+           "check_pages": a.check_pages, "verbose": a.verbose,
+           "dxf": not a.no_dxf, "dxf_texth": a.dxf_texth}
     run(os.path.abspath(a.path), a.out, opt)
 
 

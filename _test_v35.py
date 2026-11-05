@@ -125,6 +125,53 @@ def main():
                               "all_rtk": [], "all_checks": [], "base": os.path.basename}, quiet)
         chk("规则层输出近邻高程冲突 B 级项",
             any(x["level"] == "B" and "重复编号" in x["title"] for x in fs))
+
+        # ── 5. v3.6 问题图层 DXF 导出 ──
+        from engine import dxfexp
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            dp = os.path.join(td, "问题图层_测试.dxf")
+            st = dxfexp.export_problem_layers(shp, fl, dp, text_h=2.0, log=quiet)
+            chk("DXF 文件生成", os.path.isfile(dp) and os.path.getsize(dp) > 1000,
+                os.path.getsize(dp) if os.path.isfile(dp) else 0)
+            raw = open(dp, "rb").read().decode("gbk", errors="replace")
+            ln = raw.splitlines()
+            lay = {ln[i + 2] for i, l in enumerate(ln) if l == "LAYER"}
+            need = {x[0] for x in dxfexp.LAYERS}
+            chk("DXF 六个问题图层全部定义", need <= lay, sorted(need - lay))
+            n_line = sum(1 for l in ln if l == "LINE")
+            n_text = sum(1 for l in ln if l == "TEXT")
+            n_circle = sum(1 for l in ln if l == "CIRCLE")
+            chk("DXF 图元齐全（段线+标记+注记）",
+                n_line > 0 and n_circle > 0 and n_text > len(need) * 2,
+                f"LINE {n_line} / CIRCLE {n_circle} / TEXT {n_text}")
+            texts = []
+            for i, l in enumerate(ln):
+                if l == "TEXT":
+                    j = i
+                    while j < len(ln) - 1 and ln[j] != "0":
+                        if ln[j] == "1":
+                            texts.append(ln[j + 1])
+                            break
+                        j += 1
+            chk("WS56 驼峰已注记", any("WS56" in t for t in texts))
+            chk("WS23 倒流段已注记", any("WS23" in t for t in texts))
+            chk("注记无 GBK 乱码问号", not any("?" in t for t in texts))
+            chk("DXF 版本与码页", "AC1009" in raw and "ANSI_936" in raw)
+            # 字高可设置
+            dp2 = os.path.join(td, "字高5.dxf")
+            dxfexp.export_problem_layers(shp, fl, dp2, text_h=5.0, log=quiet)
+            ln2 = open(dp2, "rb").read().decode("gbk", errors="replace").splitlines()
+            hs = set()
+            for i, l in enumerate(ln2):
+                if l == "TEXT":
+                    j = i
+                    while j < len(ln2) - 1 and ln2[j] != "0":
+                        if ln2[j] == "40":
+                            hs.add(float(ln2[j + 1]))
+                            break
+                        j += 1
+            chk("字高参数生效（全部为 5.0）", hs == {5.0}, sorted(hs)[:4])
     return summary()
 
 

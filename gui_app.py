@@ -108,6 +108,13 @@ class App:
         self.btn_html = ttk.Button(bar, text="意见书 HTML", width=11, state="disabled",
                                    command=self.open_out)
         self.btn_html.pack(side="left")
+        self.btn_dxf = ttk.Button(bar, text="问题图层DXF", width=12, state="disabled",
+                                  command=self.export_dxf)
+        self.btn_dxf.pack(side="left", padx=(8, 0))
+        ttk.Label(bar, text="字高", font=FONT_S).pack(side="left", padx=(4, 1))
+        self.var_dxfh = tk.StringVar(value="2.0")
+        ttk.Spinbox(bar, from_=0.5, to=20.0, increment=0.5, width=4,
+                    textvariable=self.var_dxfh, font=FONT_S).pack(side="left")
         self.btn_folder = ttk.Button(bar, text="输出目录", width=9, state="disabled",
                                      command=self.open_folder)
         self.btn_folder.pack(side="left", padx=4)
@@ -539,7 +546,7 @@ class App:
             return
         self.running = True
         self.btn_run.configure(state="disabled", text="检查中…")
-        for b in (self.btn_word, self.btn_html, self.btn_folder):
+        for b in (self.btn_word, self.btn_html, self.btn_folder, self.btn_dxf):
             b.configure(state="disabled")
         self.txt.delete("1.0", "end")
         self.var_status.set("检查中…")
@@ -597,7 +604,7 @@ class App:
             return
         self.out_dir = os.path.dirname(files[0])
         self.report = next((f for f in files if "汇总" in os.path.basename(f)), files[0])
-        for b in (self.btn_word, self.btn_html, self.btn_folder):
+        for b in (self.btn_word, self.btn_html, self.btn_folder, self.btn_dxf):
             b.configure(state="normal")
         self.fill_projects()
         self.fill_stats()
@@ -1186,6 +1193,34 @@ class App:
             self.log("   " + p, "ok")
         if messagebox.askyesno("已导出",
                                f"已生成 {len(paths)} 个 Word 文件：\n{self.out_dir}\n\n是否立即打开？"):
+            self._open(paths[-1])
+
+    def export_dxf(self):
+        """把五类空间问题按图层导出 DXF（字高可在工具栏设置）。"""
+        if not self.results:
+            return
+        try:
+            h = float(self.var_dxfh.get())
+        except (TypeError, ValueError):
+            h = 2.0
+        from engine import dxfexp
+        paths, errs = [], []
+        for ctx, fs in self.results:
+            try:
+                p = dxfexp.default_path(ctx["dir"], self.out_dir)
+                dxfexp.export_problem_layers(ctx["shp"], ctx["flow"], p,
+                                             text_h=h, log=lambda m: self.log(str(m)))
+                paths.append(p)
+            except Exception:  # noqa: BLE001
+                errs.append(f"{ctx['name']}:\n{traceback.format_exc()[-300:]}")
+        self.log(f"导出 DXF：{len(paths)} 个（字高 {h:g}）", "ok" if paths else "err")
+        for p in paths:
+            self.log("   " + p, "ok")
+        for e in errs:
+            self.log(e, "err")
+        if paths and messagebox.askyesno("已导出",
+                                         f"已生成 {len(paths)} 个 DXF 文件（输出目录）：\n"
+                                         f"{self.out_dir}\n\n是否立即打开？"):
             self._open(paths[-1])
 
     def open_out(self):
