@@ -92,37 +92,43 @@ class _Doc:
         # GBK 码页内无法表示的字符（如 ↔）先替换，避免 CAD 里出现问号
         s = s.encode("gbk", errors="replace").decode("gbk")
         self._rec([(0, "TEXT"), (8, layer),
+                   (7, "GB"),
                    (10, f"{x:.3f}"), (20, f"{y:.3f}"), (30, "0.0"),
-                   (40, f"{h:.3f}"), (1, s), (7, "STANDARD")])
+                   (40, f"{h:.3f}"), (1, s)])
         self.xy.append((x, y))
 
     def write(self, path):
         if not self.xy:
             raise ValueError("没有任何可写的图元（井位坐标缺失？）")
+        # 结构对齐 viewexport.export_dxf（现场验证可在 AutoCAD/CASS 打开）：
+        # HEADER 只放 $ACADVER；TABLES 必须带 LAYER 表 + STYLE 表（GB 国标字体）。
         xs = [p[0] for p in self.xy]
         ys = [p[1] for p in self.xy]
-        pad = 1.0
-        head = [
-            ("9", "$ACADVER"), ("1", "AC1009"),
-            ("9", "$DWGCODEPAGE"), ("3", "ANSI_936"),
-            ("9", "$INSBASE"),
-            ("10", "0.0"), ("20", "0.0"), ("30", "0.0"),
-            ("9", "$EXTMIN"),
-            ("10", f"{min(xs) - pad:.3f}"), ("20", f"{min(ys) - pad:.3f}"), ("30", "0.0"),
-            ("9", "$EXTMAX"),
-            ("10", f"{max(xs) + pad:.3f}"), ("20", f"{max(ys) + pad:.3f}"), ("30", "0.0"),
-        ]
-        out = ["0\nSECTION", *("\n".join(h) for h in head), "0\nENDSEC",
-               "0\nSECTION", "2\nTABLES",
-               "0\nTABLE", "2\nLAYER", "70\n%d" % len(self.layers)]
+        out = ["0", "SECTION", "2", "HEADER",
+               "9", "$ACADVER", "1", "AC1009",
+               "9", "$DWGCODEPAGE", "3", "ANSI_936",
+               "9", "$EXTMIN",
+               "10", f"{min(xs) - 1.0:.3f}", "20", f"{min(ys) - 1.0:.3f}", "30", "0.0",
+               "9", "$EXTMAX",
+               "10", f"{max(xs) + 1.0:.3f}", "20", f"{max(ys) + 1.0:.3f}", "30", "0.0",
+               "0", "ENDSEC",
+               "0", "SECTION", "2", "TABLES",
+               "0", "TABLE", "2", "LAYER",
+               "70", str(len(self.layers))]
         for nm, c in self.layers:
-            out.append(f"0\nLAYER\n2\n{nm}\n70\n0\n62\n{c}\n6\nCONTINUOUS")
-        out += ["0\nENDTAB", "0\nENDSEC",
-                "0\nSECTION", "2\nBLOCKS", "0\nENDSEC",
-                "0\nSECTION", "2\nENTITIES"]
+            out += ["0", "LAYER", "2", nm, "70", "0",
+                    "62", str(c), "6", "CONTINUOUS"]
+        out += ["0", "ENDTAB",
+                "0", "TABLE", "2", "STYLE", "70", "1",
+                "0", "STYLE", "2", "GB", "70", "0",
+                "40", "0.0", "41", "0.8", "50", "0.0", "71", "0",
+                "42", "2.5", "3", "gbenor.shx", "4", "gbcbig.shx",
+                "0", "ENDTAB",
+                "0", "ENDSEC",
+                "0", "SECTION", "2", "ENTITIES"]
         out += self.ents
-        out += ["0\nENDSEC", "0\nEOF"]
-        with open(path, "w", encoding="gbk", errors="replace", newline="\r\n") as f:
+        out += ["0", "ENDSEC", "0", "EOF"]
+        with open(path, "w", encoding="gbk", errors="replace") as f:
             f.write("\n".join(out))
 
 

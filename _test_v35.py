@@ -158,6 +158,8 @@ def main():
             chk("WS23 倒流段已注记", any("WS23" in t for t in texts))
             chk("注记无 GBK 乱码问号", not any("?" in t for t in texts))
             chk("DXF 版本与码页", "AC1009" in raw and "ANSI_936" in raw)
+            chk("DXF 含 STYLE 表与 GB 文字样式（CAD 打开必要结构）",
+                "STYLE" in ln and "GB" in ln and "gbenor.shx" in raw)
             # 字高可设置
             dp2 = os.path.join(td, "字高5.dxf")
             dxfexp.export_problem_layers(shp, fl, dp2, text_h=5.0, log=quiet)
