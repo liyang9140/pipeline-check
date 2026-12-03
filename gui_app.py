@@ -283,7 +283,7 @@ class App:
                        ("地面网格", self.var_grid), ("管体", self.var_tube)):
             ttk.Checkbutton(bar2, text=txt, variable=v,
                             command=self.apply_view_opts).pack(side="left", padx=4)
-        ttk.Label(bar2, text="（实测点 ●  连接既有井 ○）",
+        ttk.Label(bar2, text="（实测点 ●  连接既有井 ○  井室随类别分雨/污）",
                   style="Hint.TLabel").pack(side="left", padx=10)
 
         # 行3：按类别显示（类别随项目不同，载入时动态生成）
@@ -1199,15 +1199,21 @@ class App:
             cnt = {}
         n = sum(v[0] for v in cnt.values())
         L = sum(v[1] for v in cnt.values())
+        nw = sum(v[3] if len(v) > 3 else 0 for v in cnt.values())
         vis = [t for t, v in self.type_vars.items() if v.get()]
         if len(vis) == len(self.type_vars):
             self.lbl_typeinfo.configure(
-                text=f"全部 {len(cnt)} 类 · {n} 段 · {L:.1f} m")
+                text=f"全部 {len(cnt)} 类 · {n} 段 · {L:.1f} m · {nw} 井")
         else:
             ns = sum(cnt.get(t, (0, 0, 0))[0] for t in vis)
             ls = sum(cnt.get(t, (0, 0, 0))[1] for t in vis)
+            nws = 0
+            for t in vis:
+                cv_ = cnt.get(t) or ()
+                if len(cv_) > 3:
+                    nws += cv_[3]
             self.lbl_typeinfo.configure(
-                text=f"显示 {len(vis)}/{len(cnt)} 类 · {ns} 段 · {ls:.1f} m")
+                text=f"显示 {len(vis)}/{len(cnt)} 类 · {ns} 段 · {ls:.1f} m · {nws} 井")
 
     def apply_types(self):
         """勾选变化 → 只显示勾中的类别。"""
@@ -1799,19 +1805,36 @@ def selftest(path, logfile):
                         ok = False
                 except Exception:  # noqa: BLE001
                     w("     高程方向校验跳过：" + traceback.format_exc()[-200:])
-                # 按类别显示
+                # 按类别显示（v3.14：3D 井筒也一起过滤）
                 try:
+                    if v.mode != "3d":
+                        v.set_mode("3d")
+                        r.update()
+
+                    def _arcs():
+                        return sum(1 for it in v.canvas.find_all()
+                                   if v.canvas.type(it) == "arc")
+
                     tc = v.type_counts()
                     one = sorted(tc)[0]
-                    v.set_types({one})
-                    r.update()
-                    n1 = len(v.canvas.find_all())
+
+                    def _wells_of(t):
+                        vv_ = tc.get(t) or ()
+                        return vv_[3] if len(vv_) > 3 else 0
+
                     v.set_types(None)
                     r.update()
-                    n0 = len(v.canvas.find_all())
+                    n0, a0 = len(v.canvas.find_all()), _arcs()
+                    v.set_types({one})
+                    r.update()
+                    n1, a1 = len(v.canvas.find_all()), _arcs()
+                    v.set_types(None)
+                    r.update()
                     w(f"[10] 按类别显示：{len(tc)} 类 {sorted(tc)}；只显示 {one} → "
-                      f"{n0} → {n1} 对象 {'✓' if 0 < n1 < n0 else '✗'}")
-                    if not (0 < n1 < n0):
+                      f"{n0} → {n1} 对象；3D 井筒 {a0} → {a1}"
+                      f"（该类 {_wells_of(one)} 座）"
+                      f"{'✓' if 0 < n1 < n0 and a1 == _wells_of(one) and a1 < a0 else '✗'}")
+                    if not (0 < n1 < n0 and a1 == _wells_of(one) and a1 < a0):
                         ok = False
                 except Exception:  # noqa: BLE001
                     w("[10] 按类别显示：\n" + traceback.format_exc())

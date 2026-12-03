@@ -62,9 +62,10 @@ class CanvasView(tk.Frame):
         self._pt_meta = []           # [(color, solid, gid)]
         self._pt_label = []          # 主标签
         self._pt_sub = []            # 次标签（井底/地面高程）
-        self._well_a = []            # 井室立线：[(e,n,ztop,zbottom,color)]
+        self._well_a = []            # 井室：[（e,n,ztop,zbottom,color,type）]
         self._area_xyz = []          # [(e,n,z,ring_id)]
         self._area_n = []
+        self._area_t = []            # 井室面类别（与 _area_n 对齐，供按类别过滤）
         self._nseg = 0
 
         # 视图
@@ -181,14 +182,14 @@ class CanvasView(tk.Frame):
                 sub = f"{gh:.2f}"
             pt_sub.append(sub)
             if self.show_wells and gh is not None and bh is not None and abs(gh - bh) > 0.05:
-                wells.append((e, n, gh, bh, geom.color_of(p)))
+                wells.append((e, n, gh, bh, geom.color_of(p), geom.ptype(p)))
         self._pt_xyz = pt_xyz
         self._pt_meta = pt_meta
         self._pt_label = pt_lab
         self._pt_sub = pt_sub
         self._well_a = wells
 
-        area_xyz, area_n = [], []
+        area_xyz, area_n, area_t = [], [], []
         for a in self.areas:
             ring = a.get("_ring") or []
             if len(ring) < 3:
@@ -199,8 +200,10 @@ class CanvasView(tk.Frame):
             for xy in ring:
                 area_xyz.append((xy[0], xy[1], zz if zz is not None else 0.0))
             area_n.append(len(ring))
+            area_t.append(geom.ptype(a))
         self._area_xyz = area_xyz
         self._area_n = area_n
+        self._area_t = area_t
 
         self._rebuild_keep()
 
@@ -233,18 +236,31 @@ class CanvasView(tk.Frame):
             self._seg_keep = [geom.ptype(m[2]) in vt for m in self._seg_meta]
             self._pt_keep = [geom.ptype(m[3]) in vt for m in self._pt_meta]
 
+    def _well_visible(self, w):
+        """井室按类别过滤：与雨污水管线同一个「按类别显示」开关。
+
+        v3.14：原来井室不看类别，单独取消污水后污水井筒还立在那里，
+        看上去像是「井室自成一个图层、雨污水没分开」。这里让井室跟着控制。
+        """
+        vt = self.visible_types
+        return vt is None or (w[5] if len(w) > 5 else "") in vt
+
     def type_counts(self):
-        """→ {类别: (段数, 长度, 点数)}，供界面生成类别勾选条。"""
+        """→ {类别: (段数, 长度, 点数, 井室数)}，供界面生成类别勾选条。"""
         out = {}
         for m, L in zip(self._seg_meta, (geom.line_len(m[2]) for m in self._seg_meta)):
             t = geom.ptype(m[2]) or "?"
-            c = out.setdefault(t, [0, 0.0, 0])
+            c = out.setdefault(t, [0, 0.0, 0, 0])
             c[0] += 1
             c[1] += L
         for m in self._pt_meta:
             t = geom.ptype(m[3]) or "?"
-            c = out.setdefault(t, [0, 0.0, 0])
+            c = out.setdefault(t, [0, 0.0, 0, 0])
             c[2] += 1
+        for w in self._well_a:                 # 井室数也算进对应类别
+            t = (w[5] if len(w) > 5 else "") or "?"
+            c = out.setdefault(t, [0, 0.0, 0, 0])
+            c[3] += 1
         return {k: tuple(v) for k, v in out.items()}
 
     def refresh_labels(self):
@@ -261,7 +277,7 @@ class CanvasView(tk.Frame):
                 sub = f"{gh:.2f}"
             pt_sub.append(sub)
             if self.show_wells and gh is not None and bh is not None and abs(gh - bh) > 0.05:
-                wells.append((xyz[0], xyz[1], gh, bh, geom.color_of(p)))
+                wells.append((xyz[0], xyz[1], gh, bh, geom.color_of(p), geom.ptype(p)))
         self._pt_label = pt_lab
         self._pt_sub = pt_sub
         self._well_a = wells
@@ -531,12 +547,16 @@ class CanvasView(tk.Frame):
             cv.create_line(a[0], a[1], b[0], b[1], fill=GRID, width=1, dash=(2, 4))
 
     def _draw_areas(self):
+        vt = self.visible_types
         proj = self._proj(self._area_xyz)
         cv = self.canvas
         k = 0
-        for cnt in self._area_n:
+        for idx, cnt in enumerate(self._area_n):
             ring = [c for p in proj[k:k + cnt] for c in (p[0], p[1])]
             k += cnt
+            t = self._area_t[idx] if idx < len(self._area_t) else ""
+            if vt is not None and t and t not in vt:   # 井室面同样按类别过滤
+                continue
             if len(ring) >= 6:
                 cv.create_polygon(*ring, fill=WELL_FILL, outline=WELL_EDGE, width=1)
 
@@ -587,13 +607,19 @@ class CanvasView(tk.Frame):
         立井在屏幕上是垂直的一段：淡色筒身 + 上下椭圆 + 两条母线。
         筒身半宽按 1.2 m 井径换算，再夹到 3.5~11 px —— 整条管网视角里
         真实井径不足 1 px，不放大就看不出是「井」；放大后也不至于糊成柱。
+
+        v3.14：井筒按 Type 分色并跟随「按类别显示」过滤，与雨水/污水管线同层，
+        取消勾选某一类时该类的井筒一起消失。
         """
+        wells = [a for a in self._well_a if self._well_visible(a)]
+        if not wells:
+            return
         cv = self.canvas
-        n = len(self._well_a)
-        pr = self._proj([(a[0], a[1], a[2]) for a in self._well_a]
-                        + [(a[0], a[1], a[3]) for a in self._well_a])
+        n = len(wells)
+        pr = self._proj([(a[0], a[1], a[2]) for a in wells]
+                        + [(a[0], a[1], a[3]) for a in wells])
         items = []
-        for i, a in enumerate(self._well_a):
+        for i, a in enumerate(wells):
             xt, yt, dt = pr[i]
             xb, yb, db = pr[n + i]
             hw = max(3.5, min(11.0, abs(yt - yb) * 0.12 + self.scale * 0.35))
@@ -602,8 +628,8 @@ class CanvasView(tk.Frame):
         for _d, xt, yt, xb, yb, hw, col in items:
             if max(xt, xb) + hw < 0 or min(xt, xb) - hw > self.canvas.winfo_width():
                 continue
-            body = _mix(col, "#ffffff", 0.80)
-            edge = _mix(col, "#000000", 0.78)
+            body = _mix(col, "#ffffff", 0.74)
+            edge = _mix(col, "#000000", 0.72)
             eh = max(1.6, hw * 0.45)            # 椭圆短半轴（俯视压扁）
             cv.create_polygon(xt - hw, yt, xt + hw, yt, xb + hw, yb, xb - hw, yb,
                               fill=body, outline="")
@@ -611,7 +637,7 @@ class CanvasView(tk.Frame):
                 cv.create_line(xt + sgn * hw, yt, xb + sgn * hw, yb,
                                fill=edge, width=1)
             cv.create_oval(xt - hw, yt - eh, xt + hw, yt + eh,
-                           fill=_mix(col, "#ffffff", 0.60), outline=edge, width=1)
+                           fill=_mix(col, "#ffffff", 0.52), outline=edge, width=1)
             cv.create_arc(xb - hw, yb - eh, xb + hw, yb + eh, start=180, extent=180,
                           style="arc", outline=edge, width=1)
 

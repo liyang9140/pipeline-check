@@ -71,6 +71,28 @@ for it in v.canvas.find_all():
 chk(kinds0.get("arc", 0) == 0, "取消「井室」后不再画井筒")
 v.show_wells = True
 
+print("\n[1b2] 井室按类别分离（v3.14）")
+from collections import Counter  # noqa: E402
+_wc = Counter(a[5] for a in v._well_a)
+chk(set(_wc) <= {"YS", "WS"}, f"井室带类别 {dict(_wc)}")
+chk(len({a[4] for a in v._well_a if a[5] == "YS"}) > 0
+    and len({a[4] for a in v._well_a if a[5] == "WS"}) > 0, "雨/污水井室分色")
+
+
+def _arcs():
+    return sum(1 for it in v.canvas.find_all() if v.canvas.type(it) == "arc")
+
+
+for t in ("YS", "WS"):
+    v.set_types({t})
+    v.update()
+    want_n = _wc.get(t, 0)
+    chk(_arcs() == want_n, f"只显示{t}：井筒 {_arcs()} 座 / 该类 {want_n} 座")
+chk(_arcs() == _wc.get("WS", 0), "过滤后不再画被隐藏类别的井筒")
+v.set_types(None)
+v.update()
+chk(_arcs() == len(v._well_a), f"全选恢复全部井筒 {len(v._well_a)} 座")
+
 print("\n[1c] 平面管径标注在两井中间")
 v.set_mode("2d")
 v.invalidate()
