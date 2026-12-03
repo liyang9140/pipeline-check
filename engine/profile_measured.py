@@ -30,7 +30,7 @@ import math
 import os
 import re
 
-from . import dxfexp, profile_dxf
+from . import dxfexp, planview, profile_dxf
 
 _KIND_RE = re.compile(r"(雨|污)")
 
@@ -227,6 +227,15 @@ def _f(v):
         return None
 
 
+def _short_road(v):
+    """道路名截短：「嘉唐公路（树屏路-绿意路）」→「嘉唐公路」，平面图标管位用。"""
+    s = str(v or "").strip()
+    if not s:
+        return ""
+    s = re.split(r"[（(]", s)[0].strip()
+    return s[:9]
+
+
 def load_survey(data_dir, log=print):
     """读成果 SHP 点/线表 → 点空间索引 + 井号映射。"""
     try:
@@ -247,6 +256,9 @@ def load_survey(data_dir, log=print):
         is_ln = low.endswith("l.shp")
         if not (is_pt or is_ln):
             continue
+        # 文件名区分雨/污（XYSP/XYSL=雨水，XWSP/XWSL=污水），平面图按类别取用
+        up = fn.upper()
+        kind = "雨水" if "_XY" in up else ("污水" if "_XW" in up else "")
         try:
             r = shapefile.Reader(os.path.join(data_dir, fn), encoding="gbk")
         except Exception as e:  # noqa: BLE001
@@ -272,6 +284,8 @@ def load_survey(data_dir, log=print):
                     "code": str(rec(row, "InfoCode") or "").strip(),
                     "gid": str(rec(row, "GID") or "").strip(),
                     "name": "",
+                    "kind": kind,
+                    "road": _short_road(rec(row, "RoadName")),
                     "z": (sh.z[0] if getattr(sh, "z", None) else None),
                 }
             _log(log, f"  {fn}：{len(r)} 点")
@@ -283,7 +297,9 @@ def load_survey(data_dir, log=print):
                 d = max([v for v in (h, w) if v] or [0]) / 1000.0
                 dn[gid] = d
                 if len(sh.points) >= 2 and d:
-                    lines.append({"a": sh.points[0][:2], "b": sh.points[-1][:2], "dn": d})
+                    lines.append({"a": sh.points[0][:2], "b": sh.points[-1][:2],
+                                  "dn": d, "kind": kind, "gid": gid,
+                                  "geom": [(p[0], p[1]) for p in sh.points]})
     return {"pts": pts, "names": names, "dn": dn, "lines": lines}
 
 
@@ -457,6 +473,7 @@ def build_nodes(align, survey, names, options=None, log=print):
                     "ground": hit.get("ground"), "bottom": bottom,
                     "gid": str(hit.get("gid") or "").upper(),
                     "dn_next": dn_next,
+                    "road": hit.get("road") or "",
                 })
             out[kind].append({"nodes": nodes, "sta_end": sta})
     _fix_names(out, log)
@@ -553,6 +570,10 @@ def export_measured(data, survey, path, kind, options=None, log=print):
     500/v_den 单位；竖向夸张 = 两者之比 = h_den/v_den。默认 1:1000/1:100 时
     横 0.5 单位/m、竖 5 单位/m，与设计图「管线纵断面.dxf」完全一致（旧版没乘
     分母，出图比设计图大 2 倍，且改横向比例不生效）。
+
+    平纵断面（v3.16）：options["plan"] 为真时，每段纵断面下方再加一条
+    **沿里程展开的平面带**（见 planview）：同一里程同一条竖网格上下贯通，
+    井位严格对齐；带宽、字高、设计平面叠底均可选。
     """
     opt = options or {}
     h_den = float(opt.get("h_den", 1000.0)) or 1000.0
@@ -568,6 +589,31 @@ def export_measured(data, survey, path, kind, options=None, log=print):
     grid_h = float(opt.get("grid_h_step", 1.0)) or 1.0
     dn = float(opt.get("default_dn", 0.0)) or _chain_dn(
         [n for c in data.get(kind, []) for n in c["nodes"]], survey, opt)
+
+    # ── 平面带参数（v3.16）──
+    want_plan = bool(opt.get("plan", True))
+    plan_w = float(opt.get("plan_width", 20.0) or 20.0)
+    if plan_w < 4.0:
+        plan_w = 4.0
+    plan_h = plan_w * hs                       # 带宽在图上的高度（真比例）
+    # 字高：标注条已挪到带外，不再受带宽挤字；按纵断面字高的 0.5 倍、
+    # 且不超过带宽的 0.13 倍（带宽给很大时字也不至于大到压住管线）
+    plan_pt = float(opt.get("plan_text_h", 0.0) or 0.0) or min(
+        text_h * 0.5, plan_h * 0.13)
+    plan_strip = planview.strip_h(plan_pt)     # 带下四行标注条高度
+    plan_pad = plan_strip + plan_pt * 1.9      # 标注条 + 转折角小字，带下留白
+    plan_gap = text_h * 6.0                    # 带宽上沿到纵断图底（放竖排桩号）
+    design = opt.get("_plan_design")           # 已读好的设计平面图元（按类别过滤后）
+    road = opt.get("_plan_road")               # 道路中心线折线（算「管位」用）
+    if want_plan and design is None and str(opt.get("plan_design") or "").strip():
+        # 直接调 export_measured 时自己读一遍（走 run/export_all 时已预读并过滤好）
+        dp = str(opt.get("plan_design")).strip().strip('"')
+        if os.path.isfile(dp):
+            _log(log, f"  设计平面叠底：{os.path.basename(dp)}")
+            design = planview.read_design(dp, kind, log)
+            road = planview.center_curves(design, opt.get("plan_center_layer"))
+        else:
+            _log(log, f"  设计平面 DXF 不存在，跳过叠底：{dp}")
 
     doc = dxfexp._Doc()
     for part, color in _LAYERS.items():
@@ -591,17 +637,28 @@ def export_measured(data, survey, path, kind, options=None, log=print):
         if not es:
             es = [0.0]
         lo, hi = min(es), max(es)
-        rows.append((ycursor, lo, hi))
-        ycursor += (hi - lo) * vs + 9.0 * vs     # 段间距 ≈ 9 m 高程当量
+        # 由下往上排：平面带在最下，其上留出桩号行，再往上才是纵断面
+        floor = ycursor + (plan_pad + plan_h + plan_gap if want_plan else 0.0)
+        ybase = floor - lo * vs
+        plan_y = ycursor + plan_pad + plan_h / 2.0 if want_plan else 0.0
+        rows.append((ybase, lo, hi, plan_y))
+        ycursor = ybase + hi * vs + 9.0 * vs     # 段间距 ≈ 9 m 高程当量
 
     total_nodes = 0
-    for ch, (ybase, zlo, zhi) in zip(chains, rows):
+    total_plan = 0
+    plan_skip = 0
+    plan_lead = 0
+    for ch, (ybase, zlo, zhi, plan_y) in zip(chains, rows):
         nodes = ch["nodes"]
         total_nodes += len(nodes)
         X = lambda s: s * hs                                  # noqa: E731
         Y = lambda v: ybase + (v or 0) * vs                    # noqa: E731
         sta_max = ch["sta_end"] or 0.0
-        x_lo, x_hi = -10.0 * hs, X(sta_max) + 10.0 * hs
+        # 右留白：出平面时多留一点——带下标注条里最后一两座井常常挤在桩号末端，
+        # 让位后标注还要再往右拖一段，留窄了就得整条丢掉（v3.16）
+        x_lo, x_hi = -10.0 * hs, X(sta_max) + (20.0 * hs if want_plan else 10.0 * hs)
+        band_lo = plan_y - plan_h / 2.0                        # 平面带下沿
+        band_hi = plan_y + plan_h / 2.0                        # 平面带上沿
 
         # 井筒几何先算一遍：网格、井壁、管段都要按它让位
         box = {}
@@ -638,7 +695,9 @@ def export_measured(data, survey, path, kind, options=None, log=print):
         row_max = max((v[0] for v in name_plan.values()), default=0)
 
         # ① 横向网格：按高程等间距（默认 1 m）横贯全段 + 左侧高程注记
-        e0 = math.floor(zlo / grid_h) * grid_h
+        #    自「不低于管底的第一根整米线」起：往下画就会伸进平面带与桩号区
+        #    （v3.16 出平纵断面后尤其明显）
+        e0 = math.ceil(zlo / grid_h - 1e-9) * grid_h
         e1 = math.ceil(zhi / grid_h) * grid_h
         ev = e0
         while ev <= e1 + 1e-6:
@@ -651,7 +710,9 @@ def export_measured(data, survey, path, kind, options=None, log=print):
         # ② 竖向网格：每口雨污水节点一根，自图底贯通至图顶、纵向穿过井筒，
         #    与横向网格交织成断面网格（v3.13：上版在井筒处断开，看着像没有纵网格）。
         #    单独占「竖网格」图层，可整层关掉。
-        g_lo = Y(zlo) - text_h * 1.2       # 图底（留出桩号文字位置）
+        #    v3.16：出平纵断面时，网格一直贯到平面带底边，井位上下对齐一目了然。
+        #    v3.16：带下是标注条，网格止于带底，免得竖线穿字。
+        g_lo = band_lo if want_plan else (Y(zlo) - text_h * 1.2)
         g_hi = Y(zhi) + text_h * (1.2 + 1.45 * row_max)   # 图顶，压过最高一层井号
         well_gx = set()
         for n in nodes:
@@ -660,7 +721,8 @@ def export_measured(data, survey, path, kind, options=None, log=print):
             doc.line(L("竖网格"), gx, g_lo, gx, g_hi)
 
         # 整桩竖网格：更淡的次级网格，与井位竖线重合时不重复画；
-        # 桩号文字改为竖排（旋转 90°），放在图底下方（v3.13）
+        # 桩号文字竖排（旋转 90°）：出平面时放在平面带与纵断面之间的空档里
+        # （两边共用同一排桩号，正好咬合），不出平面时放在图底下方（v3.13）
         s = 0.0
         while s <= sta_max + 1e-6:
             gx = X(s)
@@ -669,8 +731,9 @@ def export_measured(data, survey, path, kind, options=None, log=print):
             txt = _fmt_sta(s)
             h_s = text_h * 0.55
             w_s = _tw(txt, h_s)            # 竖排后占的是 y 方向长度
-            doc.text(L("标注"), gx + h_s * 0.32, g_lo - text_h * 0.55 - w_s,
-                     h_s, txt, rot=90)
+            y_sta = (band_hi + text_h * 0.45 if want_plan
+                     else g_lo - text_h * 0.55 - w_s)
+            doc.text(L("标注"), gx + h_s * 0.32, y_sta, h_s, txt, rot=90)
             s += grid_step
 
         # ③ 地面线（成果库 GroundH）
@@ -768,19 +831,47 @@ def export_measured(data, survey, path, kind, options=None, log=print):
             _ctext(doc, L("标注"), xm, ym + text_h * (0.35 + r * 1.15), dn_h, txt_dn)
 
         # ⑦ 段标题（井号用了多层时整体抬高，避免压住编号）
+        axis = planview.Axis(nodes) if want_plan else None
         dns = [n.get("dn_next") for n in nodes if n.get("dn_next")]
         dn_txt = (f"DN{int(min(dns) * 1000)}~{int(max(dns) * 1000)}" if dns
                   else f"DN{int(dn * 1000)}")
+        brg = ""
+        if axis is not None:
+            az_, sect_ = axis.bearing()
+            brg = f"  走向{sect_}{az_:.0f}°"
         doc.text(L("标题"), x_lo,
                  Y(zhi) + text_h * (4.7 + row_max * 1.45), text_h * 1.35,
-                 f"{kind}主管纵断面  1:{int(h_den)}/{int(v_den)}  "
-                 f"夸张{int(round(vexag))}×  {dn_txt}  {len(nodes)}座")
+                 f"{kind}主管{'平纵断面' if want_plan else '纵断面'}  "
+                 f"1:{int(h_den)}/{int(v_den)}  夸张{int(round(vexag))}×  {dn_txt}  "
+                 f"{len(nodes)}座{brg}"
+                 + (f"  平面带宽{plan_w:g}m" if want_plan else ""))
+
+        # ⑧ 平面带（v3.16）：与纵断面同一里程刻度，井位上下对齐
+        if want_plan:
+            st = planview.draw(
+                doc, kind, axis, nodes, survey, plan_y, hs, plan_w / 2.0,
+                plan_pt, x_lo, x_hi, design=design, road=road, log=log)
+            total_plan += st["wells"]
+            plan_skip += st["skip"]
+            plan_lead += st["lead"]
+            # 带宽左侧竖排小字，标明这一条是平面（带身 + 标注条整体居中标）
+            doc.text(L("标注"), x_lo - plan_pt * 1.4,
+                     band_lo - plan_strip * 0.62, plan_pt * 0.8, "平面图", rot=90)
 
     path = _write_or_rename(doc, path, log)
-    _log(log, f"  {kind}纵断面导出：{len(chains)} 段 / {total_nodes} 井 → {os.path.basename(path)}")
+    _log(log, f"  {kind}{'平纵断面' if want_plan else '纵断面'}导出："
+              f"{len(chains)} 段 / {total_nodes} 井 → {os.path.basename(path)}")
+    if want_plan:
+        _log(log, f"    平面带：带宽 {plan_w:g} m（两侧各 {plan_w / 2:g} m）、"
+                  f"字高 {plan_pt:.2f}、共 {total_plan} 井标注"
+                  + (f"（{plan_lead} 口井密让位加引线）" if plan_lead else "")
+                  + (f"（{plan_skip} 口井过密未标）" if plan_skip else ""))
     return {"kind": kind, "chains": len(chains), "nodes": total_nodes,
-            "path": path, "dn": dn, "vexag": vexag, "scale": f"1:{int(h_den)} / 1:{int(v_den)}",
-            "unit_h": hs, "unit_v": vs}
+            "path": path, "dn": dn, "vexag": vexag,
+            "scale": f"1:{int(h_den)} / 1:{int(v_den)}",
+            "unit_h": hs, "unit_v": vs,
+            "plan": want_plan, "plan_wells": total_plan, "plan_width": plan_w,
+            "plan_skip": plan_skip, "plan_lead": plan_lead}
 
 
 def _write_or_rename(doc, path, log=print):
@@ -798,10 +889,31 @@ def _write_or_rename(doc, path, log=print):
 
 
 def export_all(data, survey, rain_path, sew_path, options=None, log=print):
+    """雨水/污水各出一份；有设计平面 DXF 时按类别预处理一次，两类共用。"""
+    opt = options or {}
+    design_all = None
+    dp = str(opt.get("plan_design") or "").strip().strip('"')
+    if opt.get("plan", True) and dp:
+        if os.path.isfile(dp):
+            _log(log, f"设计平面叠底：{os.path.basename(dp)}")
+            design_all = planview.read_design(dp, None, log)
+        else:
+            _log(log, f"设计平面 DXF 不存在，跳过叠底：{dp}")
+
     out = {}
     for kind, path in (("雨水", rain_path), ("污水", sew_path)):
-        if data.get(kind):
-            out[kind] = export_measured(data, survey, path, kind, options, log)
+        if not data.get(kind):
+            continue
+        o = dict(opt)
+        if design_all:
+            # 图层名带「雨」「污」的按类别过滤，道路/建筑等中性图层两类都叠
+            o["_plan_design"] = [
+                (lay, pts) for lay, pts in design_all
+                if not planview._kind_of_layer(lay)
+                or planview._kind_of_layer(lay) == kind]
+            o["_plan_road"] = planview.center_curves(
+                design_all, opt.get("plan_center_layer"))
+        out[kind] = export_measured(data, survey, path, kind, o, log)
     return out
 
 

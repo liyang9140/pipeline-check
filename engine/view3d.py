@@ -1067,6 +1067,30 @@ class CanvasView(tk.Frame):
         # 滚轮没有「松手」事件，_lq 不会自己回落：不补这一下，缩放后底图永远不重合成
         self._settle_later()
 
+    def zoom_by(self, factor, anchor=None):
+        """按倍数缩放视图（界面上的 ＋/－ 按钮，v3.16）。
+
+        默认以画布中心为不动点：pan 与 scale 等比放大，屏幕中心对应的
+        投影坐标不变（2D/3D 通用）。传 anchor=(x, y) 时以该屏幕点为不动点
+        （与滚轮口径一致）。
+        """
+        try:
+            factor = float(factor)
+        except (TypeError, ValueError):
+            return
+        if factor <= 0:
+            return
+        w = self.canvas.winfo_width() / 2
+        h = self.canvas.winfo_height() / 2
+        ax, ay = anchor if anchor else (w, h)
+        ux = (ax - w - self.pan_x) / self.scale
+        uy = (ay - h - self.pan_y) / self.scale
+        self.scale = max(1e-6, min(1e5, self.scale * factor))
+        self.pan_x = ax - w - ux * self.scale
+        self.pan_y = ay - h - uy * self.scale
+        self.invalidate(low_quality=True)
+        self._settle_later()
+
     def _pick(self, mx, my):
         best, bestd = None, PICK_TOL
         if self.show_points and self._pt_xyz:

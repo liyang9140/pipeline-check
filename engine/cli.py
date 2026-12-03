@@ -387,6 +387,16 @@ def main():
     ap.add_argument("--profile-hgrid", type=float, default=1.0, help="横向高程网格间距（米，默认 1）")
     ap.add_argument("--profile-join-gap", type=float, default=10.0,
                     help="两段管首尾间距 ≤ 此值则连绘为一段，> 此值才分段（米，默认 10）")
+    ap.add_argument("--no-plan", action="store_true",
+                    help="实测纵断面不带平面图（默认带：纵断面下方加沿里程展开的平面带）")
+    ap.add_argument("--plan-width", type=float, default=20.0,
+                    help="平面带宽（米，管线居中，默认 20）")
+    ap.add_argument("--plan-texth", type=float, default=0.0,
+                    help="平面图字高（图形单位，0=按带宽自动）")
+    ap.add_argument("--plan-design", default=None,
+                    help="设计平面 DXF：叠在平面带下层（按图层名含雨/污自动分类）")
+    ap.add_argument("--plan-center-layer", default=None,
+                    help="道路中心线图层关键字（算「管位=距路中」，留空自动找中线/中心线）")
     ap.add_argument("-v", "--verbose", action="store_true", help="逐页显示识别进度")
     a = ap.parse_args()
 
@@ -396,14 +406,18 @@ def main():
                "node_w": a.profile_node_w, "node_h": a.profile_node_h,
                "node_cap": a.profile_node_cap, "text_h": a.profile_texth,
                "grid_step": a.profile_grid_step, "grid_h_step": a.profile_hgrid,
-               "join_gap": a.profile_join_gap}
+               "join_gap": a.profile_join_gap,
+               "plan": not a.no_plan, "plan_width": a.plan_width,
+               "plan_text_h": a.plan_texth, "plan_design": a.plan_design,
+               "plan_center_layer": a.plan_center_layer}
         base = os.path.splitext(a.profile_out or a.profile_dxf)[0]
         data_dir = a.profile_data or os.path.dirname(os.path.abspath(a.profile_dxf))
         res = pmod.run(a.profile_dxf, data_dir,
                        base + "_雨水实测纵断面.dxf",
                        base + "_污水实测纵断面.dxf", opt)
         for k, v in res.items():
-            print(f"{k}：{v['chains']} 段 / {v['nodes']} 井 → {v['path']}"
+            print(f"{k}：{v['chains']} 段 / {v['nodes']} 井"
+                  f"（平面 {v.get('plan_wells', 0)} 井）→ {v['path']}"
                   f"（横竖比例 {v['scale']}）")
         return 0
     opt = {"enabled": not a.no_ocr, "dpi": a.dpi, "cert_pages": a.cert_pages,

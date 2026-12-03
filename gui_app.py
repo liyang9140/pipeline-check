@@ -240,6 +240,13 @@ class App:
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=8)
         self.btn_fit = ttk.Button(bar, text="全图", width=6, command=lambda: self.gv.fit())
         self.btn_fit.pack(side="left")
+        # 放大 / 缩小（v3.16）：以画布中心为不动点，2D/3D 通用
+        self.btn_zoom_out = ttk.Button(bar, text="－", width=3,
+                                       command=lambda: self.zoom_view(1 / 1.25))
+        self.btn_zoom_out.pack(side="left", padx=(4, 0))
+        self.btn_zoom_in = ttk.Button(bar, text="＋", width=3,
+                                      command=lambda: self.zoom_view(1.25))
+        self.btn_zoom_in.pack(side="left", padx=2)
         self.btn_reset = ttk.Button(bar, text="复位", width=6,
                                     command=lambda: self.gv.reset_view())
         self.btn_reset.pack(side="left", padx=2)
@@ -732,16 +739,68 @@ class App:
         ttk.Label(r3b, text="m（两段管首尾间距≤此值连绘成一段，>此值才分段）",
                   style="Hint.TLabel").pack(side="left", padx=3)
 
+        # 平纵断面（v3.16）：纵断面下方加一条沿里程展开的平面带
+        r3c = ttk.Frame(top)
+        r3c.pack(fill="x", padx=8, pady=(4, 2))
+        self.var_plan = tk.BooleanVar(value=True)
+        ttk.Checkbutton(r3c, text="同时输出平面图（平纵断面图）", variable=self.var_plan,
+                        command=self._on_plan_toggle).pack(side="left")
+        ttk.Label(r3c, text="平面宽度", style="Hint.TLabel").pack(side="left", padx=(12, 2))
+        self.var_plan_w = tk.StringVar(value="20")
+        ttk.Entry(r3c, textvariable=self.var_plan_w, width=5).pack(side="left")
+        ttk.Label(r3c, text="m（管线居中，两侧各一半）",
+                  style="Hint.TLabel").pack(side="left", padx=3)
+        ttk.Label(r3c, text="平面字高", style="Hint.TLabel").pack(side="left", padx=(10, 2))
+        self.var_plan_th = tk.StringVar(value="")
+        ttk.Entry(r3c, textvariable=self.var_plan_th, width=5).pack(side="left")
+        ttk.Label(r3c, text="（留空自动；四行排带下标注条：井号/管径/管底/管位）",
+                  style="Hint.TLabel").pack(side="left", padx=3)
+
+        r3d = ttk.Frame(top)
+        r3d.pack(fill="x", padx=8, pady=(0, 2))
+        ttk.Label(r3d, text="设计平面 DXF", width=13).pack(side="left")
+        self.var_plan_dxf = tk.StringVar()
+        self.ent_plan_dxf = ttk.Entry(r3d, textvariable=self.var_plan_dxf, font=FONT_S)
+        self.ent_plan_dxf.pack(side="left", fill="x", expand=True, padx=4)
+        self.btn_plan_dxf = ttk.Button(r3d, text="浏览…", width=7,
+                                       command=self.pick_plan_dxf)
+        self.btn_plan_dxf.pack(side="left")
+        ttk.Label(r3d, text="路中图层", style="Hint.TLabel").pack(side="left", padx=(8, 2))
+        self.var_plan_center = tk.StringVar()
+        self.ent_plan_center = ttk.Entry(r3d, textvariable=self.var_plan_center, width=12)
+        self.ent_plan_center.pack(side="left")
+        ttk.Label(r3d, text="（可选：填了算「管位=距路中」，留空自动找含中线/中心线的图层）",
+                  style="Hint.TLabel").pack(side="left", padx=4)
+
         r4 = ttk.Frame(top)
         r4.pack(fill="x", padx=8, pady=(2, 6))
         ttk.Button(r4, text="导出实测纵断面 DXF（雨水+污水）", width=30,
                    style="Run.TButton", command=self.run_profile).pack(side="left")
-        ttk.Label(r4, text="图层：纵断面-雨/污-{管底,管顶,地面线,井节点,竖网格,横网格,整桩网格,标注}",
+        ttk.Label(r4, text="图层：纵断面-雨/污-{管底,管顶,地面线,井节点,竖网格,横网格,整桩网格,标注}"
+                           " + 平面-雨/污-{管线,井节点,管线点,标注,边框,设计-*}",
                   style="Hint.TLabel").pack(side="left", padx=8)
 
         self.txt_prof = tk.Text(self.tab_profile, height=8, wrap="word", font=FONT_S,
                                 bg="#f7f9fb", relief="flat", padx=8, pady=6)
         self.txt_prof.pack(fill="both", expand=True, padx=8, pady=4)
+        self._on_plan_toggle()
+
+    def _on_plan_toggle(self):
+        """勾掉「输出平面图」时，设计平面/路中图层一并置灰（避免误以为还在生效）。"""
+        on = bool(self.var_plan.get())
+        st = "normal" if on else "disabled"
+        for w in (self.ent_plan_dxf, self.btn_plan_dxf, self.ent_plan_center):
+            try:
+                w.configure(state=st)
+            except tk.TclError:
+                pass
+
+    def pick_plan_dxf(self):
+        p = filedialog.askopenfilename(title="选择设计平面 DXF（叠在平面带下层）",
+                                       filetypes=[("DXF", "*.dxf"), ("全部", "*.*")],
+                                       initialdir=self.var_dir.get() or ".")
+        if p:
+            self.var_plan_dxf.set(os.path.normpath(p))
 
     def pick_prof_align(self):
         p = filedialog.askopenfilename(title="选择主管走向 DXF",
@@ -774,6 +833,14 @@ class App:
             "grid_step": self._numval(self.var_prof_step, 20.0),
             "grid_h_step": self._numval(self.var_prof_hgrid, 1.0),
             "join_gap": self._numval(self.var_prof_gap, 10.0),
+            # 平纵断面（v3.16）
+            "plan": bool(self.var_plan.get()),
+            "plan_width": self._numval(self.var_plan_w, 20.0),
+            "plan_text_h": self._numval(self.var_plan_th, 0.0),
+            "plan_design": (self.var_plan_dxf.get().strip().strip('"')
+                            if self.var_plan.get() else ""),
+            "plan_center_layer": (self.var_plan_center.get().strip()
+                                  if self.var_plan.get() else ""),
         }
         out_dir = self.out_dir or os.path.join(os.path.dirname(align), "_纵断面导出")
         os.makedirs(out_dir, exist_ok=True)
@@ -782,12 +849,16 @@ class App:
             rain = os.path.join(out_dir, base + "_雨水实测纵断面.dxf")
             sew = os.path.join(out_dir, base + "_污水实测纵断面.dxf")
             res = profile_measured.run(align, data_dir, rain, sew, opt, self.log)
-            lines = [f"{k}：{v['chains']} 段 / {v['nodes']} 井 → {v['path']}"
+            lines = [f"{k}：{v['chains']} 段 / {v['nodes']} 井"
+                     f"（平面 {v.get('plan_wells', 0)} 井）→ {v['path']}"
                      for k, v in res.items()]
             self.txt_prof.delete("1.0", "end")
             self.txt_prof.insert("end", "导出完成\n" + "\n".join(lines) + "\n")
             self.log("实测纵断面 DXF 导出完成：" + "；".join(lines))
-            messagebox.showinfo("完成", "雨水/污水实测纵断面 DXF 已导出（段间≤阈值自动连绘）")
+            messagebox.showinfo(
+                "完成",
+                "雨水/污水实测" + ("平纵断面" if opt["plan"] else "纵断面")
+                + " DXF 已导出（段间≤阈值自动连绘）")
         except Exception as e:  # noqa: BLE001
             self.txt_prof.delete("1.0", "end")
             self.txt_prof.insert("end", f"导出失败：{e}\n")
@@ -1158,6 +1229,10 @@ class App:
                     hit += 1
         if hit:
             self.log(f"   点号回填：{hit} 个（报告成果表 ↔ 入库点坐标匹配）", "dim")
+
+    def zoom_view(self, factor):
+        """放大/缩小（v3.16）：以画布中心为不动点，滚轮同样可用。"""
+        self.gv.zoom_by(factor)
 
     def on_mode(self):
         m = self.var_mode.get()
@@ -2114,10 +2189,17 @@ def selftest(path, logfile):
                     dst_r = os.path.join(outdir, "_selftest_雨水实测纵断面.dxf")
                     dst_s = os.path.join(outdir, "_selftest_污水实测纵断面.dxf")
                     st = profile_measured.run(src_align, data_dir, dst_r, dst_s)
+                    txt = open(dst_r, "rb").read().decode("gbk", "ignore")
+                    has_plan = ("平面-雨水-井节点" in txt and "平面-雨水-标注" in txt
+                                and "平面-雨水-边框" in txt)
                     good10 = (all(os.path.getsize(p) > 5000 for p in (dst_r, dst_s))
-                              and st["雨水"]["nodes"] > 0 and st["污水"]["nodes"] > 0)
-                    w(f"[11] 实测纵断面：雨水 {st['雨水']['nodes']} 井 / "
-                      f"污水 {st['污水']['nodes']} 井 → "
+                              and st["雨水"]["nodes"] > 0 and st["污水"]["nodes"] > 0
+                              and has_plan
+                              and st["雨水"]["plan_wells"] == st["雨水"]["nodes"])
+                    w(f"[11] 实测平纵断面：雨水 {st['雨水']['nodes']} 井 / "
+                      f"污水 {st['污水']['nodes']} 井；平面带 "
+                      f"{st['雨水']['plan_wells']} / {st['污水']['plan_wells']} 井"
+                      f"（图层 {'齐' if has_plan else '缺'}）→ "
                       f"{os.path.getsize(dst_r)} B / {os.path.getsize(dst_s)} B "
                       f"{'✓' if good10 else '✗'}")
                     if not good10:
