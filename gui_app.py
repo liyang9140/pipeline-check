@@ -53,6 +53,8 @@ class App:
         self._shp = None            # 当前项目的 SHP 数据
         self._shp_dir = ""
         self._pmap = {}             # GID → 管点
+        self._mapop_job = None      # 透明度滑条防抖
+        self._map_msg_seen = ""     # 底图状态文字缓存
 
         root.title(f"{APP_TITLE}  v{__version__}")
         root.geometry("1360x860")
@@ -286,6 +288,27 @@ class App:
         ttk.Label(bar2, text="（实测点 ●  连接既有井 ○  井室随类别分雨/污）",
                   style="Hint.TLabel").pack(side="left", padx=10)
 
+        # 行2b：底图（v3.15 高德瓦片，仅 2D 平面生效）
+        bar_map = ttk.Frame(self.tab_view)
+        bar_map.pack(fill="x", padx=6, pady=(0, 4))
+        ttk.Label(bar_map, text="底图", style="Hint.TLabel").pack(side="left")
+        self.var_map = tk.StringVar(value="vector")
+        for txt, val in (("关闭", "none"), ("矢量", "vector"), ("影像", "sat")):
+            ttk.Radiobutton(bar_map, text=txt, value=val, variable=self.var_map,
+                            command=self.apply_map_opts).pack(side="left", padx=(4, 0))
+        ttk.Label(bar_map, text="透明度", style="Hint.TLabel").pack(side="left", padx=(12, 2))
+        self.var_mapop = tk.IntVar(value=90)
+        self.scl_mapop = ttk.Scale(bar_map, from_=20, to=100, orient="horizontal",
+                                   length=130, variable=self.var_mapop,
+                                   command=self._on_map_opacity)
+        self.scl_mapop.pack(side="left")
+        self.lbl_mapop = ttk.Label(bar_map, text="90%", style="Hint.TLabel", width=5)
+        self.lbl_mapop.pack(side="left")
+        ttk.Button(bar_map, text="底图参数…", width=10,
+                   command=self.map_params_dialog).pack(side="left", padx=(10, 2))
+        self.lbl_map = ttk.Label(bar_map, text="", style="Hint.TLabel")
+        self.lbl_map.pack(side="left", padx=8)
+
         # 行3：按类别显示（类别随项目不同，载入时动态生成）
         bar3 = ttk.Frame(self.tab_view)
         bar3.pack(fill="x", padx=6, pady=(0, 4))
@@ -313,6 +336,9 @@ class App:
                              on_box_mode=self.on_box_mode)
         self.view = self.gv                      # 兼容旧引用
         self.gv.pack(fill="both", expand=True)
+        self._auto_map_params()                  # 找得到「默认参数.json」就用它
+        self.apply_map_opts()                    # 打开即带底图（矢量 90%）
+        self.root.after(900, self._tick_map_status)
 
         # 撞管结果表停靠在图形下方（同屏看平面，与原工具一致）
         self.clash_frame = ttk.Frame(gfx)
@@ -1161,6 +1187,135 @@ class App:
         v.show_tube = bool(self.var_tube.get())
         v.refresh_labels()
 
+    # ── 底图（v3.15）──
+    def _auto_map_params(self):
+        """exe 旁边/上一级有「默认参数.json」就自动套用（内置值本身也是这一套）。"""
+        self._map_param_file = ""
+        try:
+            from engine import coord as coordmod
+            p = coordmod.find_params_file()
+            if p:
+                self.gv.set_map_params(coordmod.load_params(p))
+                self._map_param_file = p
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_map_opacity(self, val=None):
+        try:
+            n = int(round(float(val)))
+        except (TypeError, ValueError):
+            n = int(self.var_mapop.get())
+        self.lbl_mapop.configure(text=f"{n}%")
+        if self._mapop_job is not None:
+            try:
+                self.root.after_cancel(self._mapop_job)
+            except Exception:  # noqa: BLE001
+                pass
+        # 拖滑条会连续回调，停 180 ms 再重合成一次（合一次几十毫秒）
+        self._mapop_job = self.root.after(180, self.apply_map_opts)
+
+    def apply_map_opts(self):
+        self._mapop_job = None
+        try:
+            op = max(0.05, min(1.0, int(self.var_mapop.get()) / 100.0))
+        except (tk.TclError, ValueError):
+            op = 0.9
+        self.gv.set_map_opacity(op)
+        self.gv.set_basemap(self.var_map.get())
+        if self.var_map.get() == "none":
+            self.lbl_map.configure(text="底图已关闭")
+        else:
+            self.lbl_map.configure(text=getattr(self.gv, "_map_msg", "") or "底图加载中…")
+
+    def _tick_map_status(self):
+        """底图状态（层级/片数/失败原因）由视图异步更新，这里定时同步到界面。"""
+        try:
+            msg = (getattr(self.gv, "_map_msg", "") or "") if self.var_map.get() != "none" else "底图已关闭"
+            if msg != self._map_msg_seen:
+                self._map_msg_seen = msg
+                self.lbl_map.configure(text=msg)
+            if self.var_map.get() == "none" and not msg:
+                self.lbl_map.configure(text="底图已关闭")
+            self.root.after(900, self._tick_map_status)
+        except Exception:  # noqa: BLE001  窗口已关
+            pass
+
+    def map_params_dialog(self):
+        """底图坐标参数（内置「上海2000-国家2000」，可导入别的 .json）。"""
+        from engine import coord as coordmod
+        win = tk.Toplevel(self.root)
+        win.title("底图坐标参数")
+        win.transient(self.root)
+        win.resizable(True, False)
+        cur = dict(getattr(self.gv, "map_params", None) or coordmod.BUILTIN_PARAMS)
+        fields = [
+            ("a", "椭球长半轴 a (m)", 6),
+            ("rf", "椭球扁率分母 1/f", 6),
+            ("central_meridian", "中央子午线 (°)", 6),
+            ("scale_factor", "投影比例因子 k0", 6),
+            ("east_offset", "东偏移 / 伪东 (m)", 6),
+            ("north_offset", "北偏移 / 伪北 (m)", 6),
+            ("prj_height", "投影面高程 (m)", 6),
+        ]
+        ents = {}
+        ttk.Label(win, text=f"当前：{cur.get('name', '自定义')}",
+                  style="Tit.TLabel").grid(row=0, column=0, columnspan=2,
+                                           sticky="w", padx=10, pady=(10, 6))
+        for i, (k, lab, w) in enumerate(fields, start=1):
+            ttk.Label(win, text=lab, style="Hint.TLabel").grid(
+                row=i, column=0, sticky="e", padx=(10, 6), pady=2)
+            e = ttk.Entry(win, width=18)
+            e.insert(0, f"{float(cur.get(k) or 0):.10g}")
+            e.grid(row=i, column=1, sticky="w", padx=(0, 10), pady=2)
+            ents[k] = e
+        note = ("说明：平面坐标 → 经纬度用高斯投影反算，基准与偏移取上面 7 个参数；"
+                "本工具内置的是「上海2000-国家2000」，数据换了坐标系时改这里或导入 json。")
+        ttk.Label(win, text=note, style="Hint.TLabel", wraplength=420,
+                  justify="left").grid(row=len(fields) + 1, column=0, columnspan=2,
+                                       sticky="w", padx=10, pady=(6, 4))
+
+        def _import():
+            from tkinter import filedialog
+            p = filedialog.askopenfilename(
+                title="选择坐标参数 json",
+                filetypes=[("JSON", "*.json"), ("所有文件", "*.*")])
+            if not p:
+                return
+            d = coordmod.load_params(p)
+            for k, e in ents.items():
+                e.delete(0, "end")
+                e.insert(0, f"{float(d.get(k) or 0):.10g}")
+            win.title("底图坐标参数 — " + os.path.basename(p))
+
+        def _default():
+            d = coordmod.BUILTIN_PARAMS
+            for k, e in ents.items():
+                e.delete(0, "end")
+                e.insert(0, f"{float(d.get(k) or 0):.10g}")
+            win.title("底图坐标参数 — 内置默认")
+
+        def _apply():
+            p = dict(cur)
+            for k, e in ents.items():
+                try:
+                    p[k] = float(e.get())
+                except ValueError:
+                    pass
+            p["name"] = "自定义"
+            self.gv.set_map_params(p)
+            self.apply_map_opts()
+            win.destroy()
+
+        bar = ttk.Frame(win)
+        bar.grid(row=len(fields) + 2, column=0, columnspan=2, sticky="e",
+                 padx=10, pady=(4, 10))
+        ttk.Button(bar, text="导入 JSON…", command=_import).pack(side="left", padx=2)
+        ttk.Button(bar, text="恢复默认", command=_default).pack(side="left", padx=2)
+        ttk.Button(bar, text="取消", command=win.destroy).pack(side="left", padx=2)
+        ttk.Button(bar, text="应用", style="Run.TButton",
+                   command=_apply).pack(side="left", padx=2)
+        return win
+
     def set_view(self, yaw_deg, pitch_deg):
         import math
         if self.gv.mode == "2d":
@@ -1839,6 +1994,33 @@ def selftest(path, logfile):
                 except Exception:  # noqa: BLE001
                     w("[10] 按类别显示：\n" + traceback.format_exc())
                     ok = False
+                # 底图模块（v3.15）：只验「装进去了、算得对、能合成」，不联网
+                try:
+                    from engine import coord as coordmod
+                    from engine import tilemap as tilemod
+                    cm = coordmod.MapProj(coordmod.BUILTIN_PARAMS)
+                    lon_, lat_ = cm.to_wgs(-22583.2247, 19570.4186)
+                    zz = coordmod.zoom_for_scale(0.7, lat_)
+                    import pymupdf as _pm
+                    _d = _pm.open()
+                    _pg = _d.new_page(width=256, height=256)
+                    _pg.draw_rect(_pm.Rect(0, 0, 256, 256), color=None, fill=(0.2, 0.4, 0.8))
+                    _png = _pg.get_pixmap(matrix=_pm.Matrix(1, 1), alpha=False,
+                                          colorspace=_pm.csRGB).tobytes("png")
+                    _d.close()
+                    _out = tilemod.compose_png(240, 160, [(0, 0, 240, 160, _png)], 0.6)
+                    v.set_basemap("vector")
+                    v.set_map_opacity(0.9)
+                    v.set_basemap("none")
+                    _okm = (120.5 < lon_ < 122.0 and 30.5 < lat_ < 32.0
+                            and _out[:4] == b"\x89PNG")
+                    w(f"[10b] 底图：平面坐标→({lon_:.5f}, {lat_:.5f}) z={zz}；"
+                      f"合成 {len(_out) // 1024} KB {'✓' if _okm else '✗'}")
+                    if not _okm:
+                        ok = False
+                except Exception:  # noqa: BLE001
+                    w("[10b] 底图：\n" + traceback.format_exc())
+                    ok = False
                 # 量距（v3.4）：2D 下两点成段、保留、可清除
                 try:
                     v.set_mode("2d")
@@ -1956,12 +2138,66 @@ def selftest(path, logfile):
     return 0 if ok else 1
 
 
+def maptest(shp_dir, out_png, logfile, style="vector", seconds=40):
+    """自检用：把 2D 底图真跑一遍（要联网取瓦片），底图另存 PNG 便于肉眼核对。"""
+    import time
+    from engine import shpio
+    out = []
+
+    def w(m):
+        out.append(m)
+        print(m)
+
+    t0 = time.time()
+    ok = True
+    root = tk.Tk()
+    root.geometry("1200x800+2500+2500")
+    v = CanvasView(root)
+    v.pack(fill="both", expand=True)
+    root.update()
+    s = shpio.load(shp_dir, log=lambda *a: None)
+    v.set_data(s["points"], s["lines"], s["areas"])
+    v.set_mode("2d")
+    root.update()
+    v.fit()
+    v.set_map_opacity(0.9)
+    v.set_basemap(style)
+    while time.time() - t0 < seconds:
+        v.invalidate()
+        root.update()
+        if v._map_img is not None and "缺" not in (v._map_msg or ""):
+            break
+        time.sleep(0.2)
+    root.update()
+    w(f"底图：{v._map_msg or '（无）'}")
+    imgs = [it for it in v.canvas.find_all() if v.canvas.type(it) == "image"]
+    ln = [it for it in v.canvas.find_all() if v.canvas.type(it) == "line"]
+    w(f"画布：底图 {len(imgs)} 张 / 管线 {len(ln)} 条 / 中心 {v.map_center()}")
+    if v._map_img is None or not imgs:
+        ok = False
+    else:
+        v._map_img.write(out_png, format="png")
+        w(f"已存 {out_png}")
+    root.destroy()
+    w(f"[结果] {'PASS' if ok else 'FAIL'}  用时 {time.time() - t0:.1f}s")
+    with open(logfile, "w", encoding="utf-8") as f:
+        f.write("\n".join(out))
+    return 0 if ok else 1
+
+
 def main():
     if "--selftest" in sys.argv:
         i = sys.argv.index("--selftest")
         p = sys.argv[i + 1] if len(sys.argv) > i + 1 else "."
         lf = sys.argv[i + 2] if len(sys.argv) > i + 2 else os.path.join(BASE, "selftest.log")
         sys.exit(selftest(p, lf))
+    if "--maptest" in sys.argv:
+        i = sys.argv.index("--maptest")
+        d = sys.argv[i + 1] if len(sys.argv) > i + 1 else "."
+        png = sys.argv[i + 2] if len(sys.argv) > i + 2 else os.path.join(BASE, "_maptest.png")
+        lf = sys.argv[i + 3] if len(sys.argv) > i + 3 else os.path.join(BASE, "_maptest.log")
+        sty = sys.argv[i + 4] if len(sys.argv) > i + 4 else "vector"
+        sys.exit(maptest(d, png, lf, sty))
     # 高 DPI：按监视器感知，避免三维视图拖影
     try:
         import ctypes

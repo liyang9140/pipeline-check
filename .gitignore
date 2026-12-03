@@ -24,6 +24,9 @@ _prev*.py
 _prev*.svg
 _prev*.png
 _t_prof*
+_t_*.png
+_t_*.bmp
+_t_*.log
 _t_out*/
 _t_*.xlsx
 _snap_*.png

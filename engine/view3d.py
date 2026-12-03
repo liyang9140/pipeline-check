@@ -26,6 +26,7 @@ import time
 import tkinter as tk
 
 from . import geom
+from . import coord, tilemap
 
 BG = "#ffffff"
 GRID = "#e8edf3"
@@ -91,6 +92,26 @@ class CanvasView(tk.Frame):
         # 3D 管体：按管径把管段画成有壁厚的圆管（v3.11 新增，默认开）
         self.show_tube = True
 
+        # ── 2D 底图（v3.15 高德瓦片）─────────────────────────────
+        # basemap: "none" 关闭 / "vector" 矢量 / "sat" 影像。
+        # 默认关（无网环境启动不卡），界面按用户选择打开。
+        self.basemap = "none"
+        self.map_opacity = 0.75          # 底图不透明度（1=原色，越小越淡）
+        self.map_params = dict(coord.BUILTIN_PARAMS)
+        self.map_lonlat = False          # 数据本身就是经纬度时置 True
+        self._mproj = None
+        self._map_store = None
+        self._map_img = None             # tk.PhotoImage
+        self._map_key = None             # 合成缓存键（视图/层级/透明度/瓦片集）
+        self._map_world0 = None          # 合成图左上角像素对应的世界坐标
+        self._map_scale = 0.0            # 合成时的 px/m（缩放变化后旧图不能再用）
+        self._map_msg = ""
+        self._map_ver = -1
+        self._map_polling = False
+        self._map_gen_at = 0.0
+        self._map_tile_n = 0
+        self._settle_job = None
+
         # 按类别显示：None=全部；否则只显示集合内的类别（如 {"YS","WS"}）
         self.visible_types = None
         self._seg_keep = []           # 与 _seg_meta 对齐的可见标志
@@ -142,6 +163,12 @@ class CanvasView(tk.Frame):
         self.points = [p for p in (points or []) if p.get("_east") is not None]
         self.lines = [l for l in (lines or []) if len(geom.geom_of(l)) >= 2]
         self.areas = list(areas or [])
+        # 数据本身是经纬度（|经|≤180、|纬|≤90）→ 底图不必做投影反算
+        pts = self.points[:400]
+        self.map_lonlat = bool(pts) and all(
+            abs(p["_east"]) <= 180 and abs(p["_north"]) <= 90 for p in pts)
+        self._mproj = None
+        self._map_key = None
         self._prep()
 
     def _prep(self):
@@ -426,6 +453,216 @@ class CanvasView(tk.Frame):
         if self._pending is None:
             self._pending = self.canvas.after_idle(self._draw)
 
+    # ══════════════════ 2D 底图（高德瓦片） ══════════════════
+    def set_basemap(self, kind):
+        """none / vector（矢量）/ sat（影像）。"""
+        kind = str(kind or "none").lower()
+        if kind not in ("none", "vector", "sat"):
+            kind = "none"
+        if kind != "none" and self._map_store is None:
+            self._map_store = tilemap.TileStore(log=self._map_log)
+        if self._map_store is not None:
+            self._map_store.reset_offline()
+        changed = kind != self.basemap
+        self.basemap = kind
+        self._map_key = None
+        if changed:
+            self._map_msg = ""
+        self.invalidate()
+
+    def set_map_opacity(self, v):
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            v = 0.75
+        self.map_opacity = max(0.05, min(1.0, v))
+        self._map_key = None
+        self.invalidate()
+
+    def set_map_params(self, params):
+        self.map_params = dict(coord.BUILTIN_PARAMS)
+        if params:
+            self.map_params.update(params)
+        self._mproj = None
+        self._map_key = None
+        self.invalidate()
+
+    def map_proj(self):
+        if self._mproj is None:
+            self._mproj = coord.MapProj(self.map_params, is_lonlat=self.map_lonlat)
+        return self._mproj
+
+    def map_center(self):
+        """视图中心 (经度, 纬度)，界面显示或自检用。"""
+        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
+        if w < 20 or self.scale <= 0:
+            return None
+        return self.map_proj().to_wgs(*self.to_world(w / 2, h / 2))
+
+    def _map_log(self, s):
+        self._map_msg = str(s)[:140]
+
+    def _map_view(self):
+        """当前 2D 视图下的底图参数：层级 z、merc→屏幕映射、瓦片范围。"""
+        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
+        if w < 20 or h < 20 or self.scale <= 0:
+            return None
+        if not self._nseg and not self._pt_xyz:
+            return None                     # 没有数据：别去拉 (0,0) 附近的瓦片
+        mp = self.map_proj()
+        ce, cn = self.to_world(w / 2, h / 2)
+        lat0 = mp.to_wgs(ce, cn)[1]
+        z = coord.zoom_for_scale(self.scale, lat0)
+        m0 = mp.to_px(ce, cn, z)
+        me = mp.to_px(ce + 50.0, cn, z)
+        mn = mp.to_px(ce, cn + 50.0, z)
+        j11, j21 = (me[0] - m0[0]) / 50.0, (me[1] - m0[1]) / 50.0
+        j12, j22 = (mn[0] - m0[0]) / 50.0, (mn[1] - m0[1]) / 50.0
+        det = j11 * j22 - j12 * j21
+        if abs(det) < 1e-12:
+            return None
+
+        def m2s(mx, my):
+            dmx, dmy = mx - m0[0], my - m0[1]
+            de = (j22 * dmx - j12 * dmy) / det
+            dn = (-j21 * dmx + j11 * dmy) / det
+            return w / 2 + de * self.scale, h / 2 - dn * self.scale
+
+        xs, ys = [], []
+        for sx, sy in ((0, 0), (w, 0), (0, h), (w, h)):
+            px, py = mp.to_px(*self.to_world(sx, sy), z)
+            xs.append(px)
+            ys.append(py)
+        n = 2 ** z
+        tx0 = max(0, int(min(xs) // 256))
+        ty0 = max(0, int(min(ys) // 256))
+        tx1 = min(n - 1, int(max(xs) // 256))
+        ty1 = min(n - 1, int(max(ys) // 256))
+        return dict(w=w, h=h, z=z, m2s=m2s, tx0=tx0, tx1=tx1, ty0=ty0, ty1=ty1,
+                    lat=lat0)
+
+    def _settle_later(self, delay=170):
+        """滚轮/连续操作停下后补一次高质量重绘（底图合成、标注、高亮都要它）。"""
+        if self._settle_job is not None:
+            try:
+                self.canvas.after_cancel(self._settle_job)
+            except Exception:  # noqa: BLE001
+                pass
+        self._settle_job = self.canvas.after(delay, self._settle)
+
+    def _settle(self):
+        self._settle_job = None
+        self._lq = False
+        self.invalidate(low_quality=False)
+
+    def _map_poll(self):
+        self._map_polling = False
+        st = self._map_store
+        if st is None:
+            return
+        if st.version != self._map_ver:
+            self.invalidate()
+        elif st.pending:
+            self._map_schedule()
+
+    def _map_schedule(self):
+        if self._map_polling:
+            return
+        self._map_polling = True
+        self.canvas.after(200, self._map_poll)
+
+    def _map_hint(self, w, h):
+        if not self._map_msg:
+            return
+        self.canvas.create_text(10, h - 28, text=self._map_msg, anchor="w",
+                                fill="#8899aa", font=("Microsoft YaHei UI", 8))
+
+    def _draw_basemap(self, w, h, lq=False):
+        """把底图铺在最底层。取不到瓦片时先给提示，等下载完自动补画。"""
+        if self.basemap == "none" or self.mode != "2d":
+            return
+        if self._map_store is None:
+            self._map_store = tilemap.TileStore(log=self._map_log)
+        cv = self.canvas
+        stale_ok = (self._map_img is not None and self._map_world0 is not None
+                    and abs(self._map_scale - self.scale) <= 1e-9)
+
+        def _paste_old():
+            if stale_ok:
+                x, y, _d = self._proj([(self._map_world0[0], self._map_world0[1], 0.0)])[0]
+                cv.create_image(x, y, image=self._map_img, anchor="nw")
+
+        if lq:                                  # 拖拽期：贴旧图，不重算不下载
+            _paste_old()
+            return
+        v = self._map_view()
+        if v is None:
+            return
+        style = "sat" if self.basemap == "sat" else "vector"
+        store = self._map_store
+        # 先把这一屏的瓦片点一遍（纯字典查询，很便宜）：
+        # 合成键必须含「已到手片数」，否则补下完的瓦片会因为键没变而永远不重合成。
+        items, missing = [], 0
+        styles = ("sat", "satlabel") if style == "sat" else ("vector",)
+        for ty in range(v["ty0"], v["ty1"] + 1):
+            for tx in range(v["tx0"], v["tx1"] + 1):
+                x0, y0 = v["m2s"](tx * 256, ty * 256)
+                x1, y1 = v["m2s"]((tx + 1) * 256, (ty + 1) * 256)
+                for st in styles:
+                    b = store.get(st, v["z"], tx, ty)
+                    if b:
+                        items.append((x0, y0, x1, y1, b))
+                    else:
+                        missing += 1
+        self._map_tile_n = len(items)
+        key = (style, v["z"], v["w"], v["h"], round(self.map_opacity, 3),
+               v["tx0"], v["ty0"], v["tx1"], v["ty1"],
+               round(self.scale, 9), round(self.pan_x, 3), round(self.pan_y, 3),
+               len(items), missing)
+        if key == self._map_key and self._map_img is not None:
+            cv.create_image(0, 0, image=self._map_img, anchor="nw")
+            if missing:
+                self._map_ver = store.version
+                self._map_schedule()
+            return
+        _paste_old()                             # 新图没合成好之前先顶旧图
+        now = time.perf_counter()
+        if self._map_img is not None and now - self._map_gen_at < 0.16:
+            # 滚轮/拖动会连续触发重绘：合成一次要几十毫秒，节流到「停下来再算」
+            if not self._map_msg:
+                self._map_msg = "底图重新合成中…"
+                self._map_hint(w, h)
+            cv.after(180, self.invalidate)
+            return
+
+        if not items:
+            self._map_msg = ("底图加载失败：连不上高德瓦片服务（检查网络/代理）"
+                             if store.offline else "底图加载中…（正在下载瓦片）")
+            self._map_hint(w, h)
+            self._map_ver = store.version
+            self._map_schedule()
+            return
+        try:
+            png = tilemap.compose_png(v["w"], v["h"], items, self.map_opacity)
+            img = tilemap.png_to_photo(png)
+        except Exception as e:  # noqa: BLE001
+            self._map_msg = f"底图合成失败：{e}"
+            self._map_hint(w, h)
+            return
+        self._map_img = img
+        self._map_key = key
+        self._map_scale = self.scale
+        self._map_world0 = self.to_world(0, 0)
+        self._map_gen_at = now
+        self._map_ver = store.version
+        name = "影像" if style == "sat" else "矢量"
+        self._map_msg = (f"底图：{name} z{v['z']} · {len(items)} 片"
+                         + (f" · 缺 {missing} 片（继续下载）" if missing else ""))
+        cv.create_image(0, 0, image=img, anchor="nw")
+        self._map_hint(w, h)
+        if missing:
+            self._map_schedule()
+
     def _draw(self):
         self._pending = None
         # 拖拽期按 15ms 节流：宁可行数少一帧，也不要高帧率造成的重影
@@ -447,6 +684,9 @@ class CanvasView(tk.Frame):
         s = self.scale
         fs = self.font_size
 
+        # ⓪ 底图（2D 才有）：必须在网格/井室/管线之前铺，否则会盖住管线
+        self._draw_basemap(w, h, lq)
+
         if not lq and self.show_grid:
             self._draw_grid(w, h)
         if not lq and self.show_wells and self._area_xyz:
@@ -461,6 +701,9 @@ class CanvasView(tk.Frame):
         if lq:
             lw = 1
         keep = self._seg_keep
+        # 底图上细线容易被地图吃掉：2D 带底图时至少 2 px
+        if self.mode == "2d" and self.basemap != "none":
+            lw = max(2, lw)
         segs = []
         for i, (col, gid, _ln) in enumerate(self._seg_meta):
             if keep and not keep[i]:
@@ -474,6 +717,10 @@ class CanvasView(tk.Frame):
             dia = self._seg_dia[i] if i < len(self._seg_dia) else 0.0
             segs.append((x1, y1, x2, y2, col, lw, (d1 + d2) * 0.5, gid, dia))
         tubes = self.mode == "3d" and self.show_tube and not lq
+        # 底图上的管线加深色描边（白边），否则红/紫细线压在彩色地图上糊成一团
+        if self.mode == "2d" and self.basemap != "none" and not lq:
+            for x1, y1, x2, y2, _col, wid, _d, _g, _dia in segs:
+                cv.create_line(x1, y1, x2, y2, fill="#ffffff", width=wid + 2)
         if self.mode == "3d" and not lq:
             segs.sort(key=lambda t: -t[6])
         if tubes:
@@ -499,6 +746,9 @@ class CanvasView(tk.Frame):
                     continue
                 if x < -20 or y < -20 or x > w + 20 or y > h + 20:
                     continue
+                if self.mode == "2d" and self.basemap != "none":
+                    cv.create_oval(x - r - 1.5, y - r - 1.5, x + r + 1.5, y + r + 1.5,
+                                   fill="#ffffff", outline="")
                 cv.create_oval(x - r, y - r, x + r, y + r,
                                fill=col if solid else "", outline=col,
                                width=1.0 if solid else 1.6)
@@ -718,6 +968,8 @@ class CanvasView(tk.Frame):
                    "左键平移 · 滚轮缩放 · 双击/F 全图 · Ctrl+左键拉框选线")
         if self._lq:
             txt = "移动中…"
+        elif self.mode == "3d" and self.basemap != "none":
+            txt += "　（底图只在 2D 平面显示）"
         self.canvas.create_text(10, h - 12, text=txt, anchor="w", fill="#9aa4b2",
                                 font=("Microsoft YaHei UI", 8))
 
@@ -812,6 +1064,8 @@ class CanvasView(tk.Frame):
         self.pan_x = e.x - w - wx * self.scale
         self.pan_y = e.y - h - wy * self.scale
         self.invalidate(low_quality=True)
+        # 滚轮没有「松手」事件，_lq 不会自己回落：不补这一下，缩放后底图永远不重合成
+        self._settle_later()
 
     def _pick(self, mx, my):
         best, bestd = None, PICK_TOL

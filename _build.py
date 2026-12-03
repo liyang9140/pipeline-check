@@ -25,6 +25,8 @@ HIDDEN = [
     "engine.mdbexp",            # v3.11 MDB 导出（ctypes 调 ODBC）
     "engine.xlsxw",             # v3.11 xlsx 写入
     "engine.wellrec",           # v3.11 窨井调查记录表
+    "engine.coord",             # v3.15 坐标换算（高德底图）
+    "engine.tilemap",           # v3.15 瓦片下载/合成
 ]
 
 EXCLUDE = ["onnxruntime", "numpy", "matplotlib", "scipy", "pandas", "PIL",
