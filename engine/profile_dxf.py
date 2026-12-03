@@ -85,6 +85,8 @@ def read_entities(path):
                     d["z" + str(c - 30)] = _f(v)
                 elif c == 40:
                     d["h"] = _f(v)
+                elif c == 50:
+                    d["rot"] = _f(v)      # 旋转角（度）
                 elif c == 1:
                     d["text"] = d.get("text", "") + v
                 elif c == 3:

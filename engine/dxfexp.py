@@ -89,16 +89,20 @@ class _Doc:
                    (40, f"{r:.3f}")])
         self.xy.append((x, y))
 
-    def text(self, layer, x, y, h, s):
+    def text(self, layer, x, y, h, s, rot=0.0):
+        """单行文字。rot=旋转角（度，逆时针），桩号竖排用 90（v3.13）。"""
         s = str(s).strip()
         if not s:
             return
         # GBK 码页内无法表示的字符（如 ↔）先替换，避免 CAD 里出现问号
         s = s.encode("gbk", errors="replace").decode("gbk")
-        self._rec([(0, "TEXT"), (8, layer),
-                   (7, "GB"),
-                   (10, f"{x:.3f}"), (20, f"{y:.3f}"), (30, "0.0"),
-                   (40, f"{h:.3f}"), (1, s)])
+        pairs = [(0, "TEXT"), (8, layer),
+                 (7, "GB"),
+                 (10, f"{x:.3f}"), (20, f"{y:.3f}"), (30, "0.0"),
+                 (40, f"{h:.3f}"), (1, s)]
+        if rot:
+            pairs.append((50, f"{rot:g}"))
+        self._rec(pairs)
         self.xy.append((x, y))
 
     def write(self, path):

@@ -496,7 +496,9 @@ def _fix_names(out, log=print):
 # ────────────────── 断面绘制 ──────────────────
 _LAYERS = {
     "管底": 1, "管顶": 3, "地面线": 8, "井节点": 7,
-    "竖网格": 8, "横网格": 8, "整桩网格": 253, "标注": 2, "标题": 5,
+    # 网格三级、各自独立图层（任一可单独关闭）：横网格与井位竖网格同色 8 号灰，
+    # 交织成统一断面网格；整桩竖网格用 253 淡一档，不抢主线（v3.13）
+    "横网格": 8, "竖网格": 8, "整桩网格": 253, "标注": 2, "标题": 5,
 }
 
 # 图形单位/米（@1:1）。设计图「管线纵断面.dxf」实测：横 1:1000 时 1 m 里程 = 0.5 单位，
@@ -616,6 +618,25 @@ def export_measured(data, survey, path, kind, options=None, log=print):
             box[(round(n["sta"], 3), round(n["bottom"], 3))] = (
                 xc, yb, yt, y1, y2, yb, yb + dseg * vs)
 
+        # ⓪ 井号文字层级预排：竖网格顶端要越过最高的那层井号，先算好
+        name_plan = {}             # id(n) -> (row, left, 文字宽)
+        row_end = [-1e9] * 4       # 各层右边界，用于多层错开避让
+        for n in nodes:
+            if n["bottom"] is None:
+                continue
+            w_nm = _tw(n["name"] or "-", text_h)
+            left = X(n["sta"]) + text_h * 0.34
+            row = None
+            for r in range(len(row_end)):
+                if left >= row_end[r] + text_h * 0.6:
+                    row = r
+                    break
+            if row is None:
+                row = min(range(len(row_end)), key=lambda r: row_end[r])
+            row_end[row] = left + w_nm
+            name_plan[id(n)] = (row, left, w_nm)
+        row_max = max((v[0] for v in name_plan.values()), default=0)
+
         # ① 横向网格：按高程等间距（默认 1 m）横贯全段 + 左侧高程注记
         e0 = math.floor(zlo / grid_h) * grid_h
         e1 = math.ceil(zhi / grid_h) * grid_h
@@ -627,31 +648,29 @@ def export_measured(data, survey, path, kind, options=None, log=print):
                      text_h * 0.7, f"{ev:.0f}")
             ev += grid_h
 
-        # ② 竖向网格：每井一根（主网格），遇井筒断开——井筒里不画线，管道保持通畅
-        #    （v3.10.1 起上端止于井筒顶，v3.12 起井筒范围内整段不画）
+        # ② 竖向网格：每口雨污水节点一根，自图底贯通至图顶、纵向穿过井筒，
+        #    与横向网格交织成断面网格（v3.13：上版在井筒处断开，看着像没有纵网格）。
+        #    单独占「竖网格」图层，可整层关掉。
+        g_lo = Y(zlo) - text_h * 1.2       # 图底（留出桩号文字位置）
+        g_hi = Y(zhi) + text_h * (1.2 + 1.45 * row_max)   # 图顶，压过最高一层井号
+        well_gx = set()
         for n in nodes:
-            gg = n["ground"] if n["ground"] is not None else n["bottom"]
             gx = X(n["sta"])
-            g_lo = Y(zlo) - text_h
-            g_hi = (Y(gg) + cap) if gg is not None else Y(zhi)
-            b = box.get((round(n["sta"], 3), round(n["bottom"], 3))) if n["bottom"] is not None else None
-            if b and b[4] > g_lo:
-                doc.line(L("竖网格"), gx, g_lo, gx, min(b[3], g_hi))
-                if g_hi > b[4]:
-                    doc.line(L("竖网格"), gx, b[4], gx, g_hi)
-            elif g_hi > g_lo:
-                doc.line(L("竖网格"), gx, g_lo, gx, g_hi)
+            well_gx.add(round(gx, 3))
+            doc.line(L("竖网格"), gx, g_lo, gx, g_hi)
+
+        # 整桩竖网格：更淡的次级网格，与井位竖线重合时不重复画；
+        # 桩号文字改为竖排（旋转 90°），放在图底下方（v3.13）
         s = 0.0
-        last_end = -1e9
         while s <= sta_max + 1e-6:
-            doc.line(L("整桩网格"), X(s), Y(zlo) - text_h * 1.2,
-                     X(s), Y(zlo) - text_h * 3.0)
+            gx = X(s)
+            if round(gx, 3) not in well_gx:
+                doc.line(L("整桩网格"), gx, g_lo, gx, g_hi)
             txt = _fmt_sta(s)
             h_s = text_h * 0.55
-            w_s = _tw(txt, h_s)
-            if X(s) + text_h * 0.2 >= last_end + text_h * 0.25:
-                doc.text(L("标注"), X(s) + text_h * 0.2, Y(zlo) - text_h * 4.6, h_s, txt)
-                last_end = X(s) + text_h * 0.2 + w_s
+            w_s = _tw(txt, h_s)            # 竖排后占的是 y 方向长度
+            doc.text(L("标注"), gx + h_s * 0.32, g_lo - text_h * 0.55 - w_s,
+                     h_s, txt, rot=90)
             s += grid_step
 
         # ③ 地面线（成果库 GroundH）
@@ -660,72 +679,65 @@ def export_measured(data, survey, path, kind, options=None, log=print):
             doc.line(L("地面线"), X(a["sta"]), Y(a["ground"]),
                      X(b["sta"]), Y(b["ground"]))
 
-        # ④ 管底线 + 管顶线（逐段按成果线表管径，始终绘制）
+        # ④ 管底线 + 管顶线：只画两井之间的管段，止于井壁外沿——
+        #    井筒内部（节点）不再画管道线，井里干净、不留穿越的线头（v3.13）
         bs = [n for n in nodes if n["bottom"] is not None]
+        hw = node_w / 2.0
         for a, b in zip(bs, bs[1:]):
             dseg = a.get("dn_next") or dn
-            doc.line(L("管底"), X(a["sta"]), Y(a["bottom"]),
-                     X(b["sta"]), Y(b["bottom"]))
-            doc.line(L("管顶"), X(a["sta"]), Y(a["bottom"]) + dseg * vs,
-                     X(b["sta"]), Y(b["bottom"]) + dseg * vs)
+            xa, xb = X(a["sta"]), X(b["sta"])
+            if xb - xa <= 2 * hw + 1e-9:            # 两井贴太近，没有管段可画
+                continue
+            x0, x1 = xa + hw, xb - hw
+            t0 = (x0 - xa) / (xb - xa)
+            t1 = (x1 - xa) / (xb - xa)
+            b0 = a["bottom"] + (b["bottom"] - a["bottom"]) * t0
+            b1 = a["bottom"] + (b["bottom"] - a["bottom"]) * t1
+            doc.line(L("管底"), x0, Y(b0), x1, Y(b1))
+            doc.line(L("管顶"), x0, Y(b0) + dseg * vs, x1, Y(b1) + dseg * vs)
 
-        # ⑤ 井节点：井筒自管底贯通至地面，上下出头，四边成框；
-        #    井壁在管道穿越处断开——管道从井筒里穿过去，看着是通的（v3.12）
-        row_end = [-1e9] * 4      # 井号各层右边界，用于多层错开避让
+        # ⑤ 井节点：井筒自管底贯通至地面，上下出头，四边成完整矩形框
+        #    （v3.13：管道线不再进井，井壁无需开口，井筒就是干净的框）
         sub_end = [-1e9] * 4      # 井筒下方「底/埋」各层右边界
-        row_max = 0               # 实际用到的最高层，标题要再往上让
         for n in nodes:
             if n["bottom"] is None:
                 continue
             xc, yb, yt, y1, y2, p_lo, p_hi = box[(round(n["sta"], 3),
                                                   round(n["bottom"], 3))]
             hw = node_w / 2.0
-            for sgn in (-1, 1):
-                xw = xc + sgn * hw
-                if p_hi <= y1 or p_lo >= y2:        # 管不在井筒范围内
-                    doc.line(L("井节点"), xw, y1, xw, y2)
-                else:
-                    if p_lo > y1:
-                        doc.line(L("井节点"), xw, y1, xw, p_lo)
-                    if p_hi < y2:
-                        doc.line(L("井节点"), xw, p_hi, xw, y2)
+            doc.line(L("井节点"), xc - hw, y1, xc - hw, y2)
+            doc.line(L("井节点"), xc + hw, y1, xc + hw, y2)
             doc.line(L("井节点"), xc - hw, y1, xc + hw, y1)
             doc.line(L("井节点"), xc - hw, y2, xc + hw, y2)
             # 井号在筒顶上方：引线 + 文字，确保不压井筒、不被竖网格划断。
             # 相邻井距离过近时逐层上移（最多 4 层），引线跟着延长（v3.10.3）
+            # 井号靠竖网格右侧起笔（左端离开中线），竖线就不会从字心穿过去；
+            # 引线由井筒顶斜拉到文字左下角（v3.13 纵网格贯通后新增）
             nm = n["name"] or "-"
-            w_nm = _tw(nm, text_h)
-            left = xc - w_nm / 2.0
-            row = None
-            for r in range(len(row_end)):
-                if left >= row_end[r] + text_h * 0.8:
-                    row = r
-                    break
-            if row is None:
-                row = min(range(len(row_end)), key=lambda r: row_end[r])
-            row_end[row] = xc + w_nm / 2.0
-            row_max = max(row_max, row)
+            row, left, _w = name_plan[id(n)]
             ytxt = y2 + cap + text_h * 0.15 + row * text_h * 1.45
-            doc.line(L("标注"), xc, y2, xc, ytxt - text_h * 0.2)
-            _ctext(doc, L("标注"), xc, ytxt, text_h, nm)
+            doc.line(L("标注"), xc, y2, left - text_h * 0.12, ytxt - text_h * 0.16)
+            doc.text(L("标注"), left, ytxt, text_h, nm)
             # 井筒下方「底 x.xxx / 埋 x.xx」两行：密集段同样分层往下让，
             # 否则 5~8 m 的小间距会糊成一团（v3.12）
             sub_h = text_h * 0.62
-            sub_w = max(_tw(f"底{n['bottom']:.3f}", sub_h),
-                        _tw(f"埋{(n['ground'] if n['ground'] is not None else 0) - n['bottom']:.2f}", sub_h))
+            t_bot = f"底{n['bottom']:.3f}"
+            t_bur = (f"埋{n['ground'] - n['bottom']:.2f}"
+                     if n["ground"] is not None else "")
+            sub_w = max(_tw(t_bot, sub_h), _tw(t_bur, sub_h))
+            sub_left = xc + text_h * 0.34          # 同样避开中线的竖网格
             sub_row = None
             for r in range(len(sub_end)):
-                if xc - sub_w / 2.0 >= sub_end[r] + text_h * 0.35:
+                if sub_left >= sub_end[r] + text_h * 0.3:
                     sub_row = r
                     break
             if sub_row is None:
                 sub_row = min(range(len(sub_end)), key=lambda r: sub_end[r])
-            sub_end[sub_row] = xc + sub_w / 2.0
+            sub_end[sub_row] = sub_left + sub_w
             ysub = y1 - text_h * 1.15 - sub_row * sub_h * 2.35
-            _ctext(doc, L("标注"), xc, ysub, sub_h, f"底{n['bottom']:.3f}")
-            if n["ground"] is not None:
-                _ctext(doc, L("标注"), xc, ysub - sub_h * 1.15, sub_h,
-                       f"埋{n['ground'] - n['bottom']:.2f}")
+            doc.text(L("标注"), sub_left, ysub, sub_h, t_bot)
+            if t_bur:
+                doc.text(L("标注"), sub_left, ysub - sub_h * 1.15, sub_h, t_bur)
 
         # ⑥ 段中标注：两井正中间标一次管径（管顶上方，不压管线）；段太短放不下
         #    时抬到第二行，保证「两井之间只有一个 DN」（v3.12）

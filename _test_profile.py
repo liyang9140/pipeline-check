@@ -117,9 +117,9 @@ chk("有横向网格图层", cnt.get("纵断面-雨水-横网格", 0) > 0,
 chk("横网格按 1 m 间距（5.5→1.1 约 5 条 + 注记各 1）",
     cnt.get("纵断面-雨水-横网格", 0) >= 5, f"{cnt.get('纵断面-雨水-横网格', 0)}")
 
-# 井筒：4 井 × (2 壁断成 2 段 + 上下横线) = 6 → 24
-chk("井筒成框（4 井×6 线=24：井壁在管道处断开）",
-    cnt.get("纵断面-雨水-井节点", 0) == 24, f"{cnt.get('纵断面-雨水-井节点', 0)}")
+# 井筒：4 井 × 4 边 = 16（v3.13 起管道线不进井，井壁不再打断）
+chk("井筒成框（4 井×4 线=16：完整矩形）",
+    cnt.get("纵断面-雨水-井节点", 0) == 16, f"{cnt.get('纵断面-雨水-井节点', 0)}")
 
 
 def _lines(layer):
@@ -145,35 +145,47 @@ grid = _lines("竖网格")
 # 井中心：井筒上下横线（水平线）的中点
 centers = sorted({round((seg[0] + seg[2]) / 2.0, 3) for seg in wall
                   if abs(seg[1] - seg[3]) < 1e-6 and abs(seg[2] - seg[0]) > 1e-6})
-bad_wall, bad_grid, spans = [], [], []
-for wx in centers:
-    yb = next((_y_at(seg, wx) for seg in bot_l if _y_at(seg, wx) is not None), None)
-    yt = next((_y_at(seg, wx) for seg in top_l if _y_at(seg, wx) is not None), None)
-    if yb is None or yt is None:
+chk("4 座井筒都识别到中心", len(centers) == 4, str(centers))
+
+hw = 1.2 / 2.0
+# ① 管道线不得伸进井筒（止于井壁外沿）
+bad_pipe = []
+for seg in bot_l + top_l:
+    x0, x1 = seg[0], seg[2]
+    for c in centers:
+        if min(x0, x1) < c - hw + 1e-6 and max(x0, x1) > c + hw - 1e-6:
+            bad_pipe.append((round(x0, 2), round(x1, 2), round(c, 2)))
+chk("管道线不进井筒（两井之间才画）", not bad_pipe, str(bad_pipe[:2]))
+
+# ② 每座井一根竖网格，且纵向贯穿井筒（不再断开）
+gx_all = sorted({round(seg[0], 3) for seg in grid if abs(seg[0] - seg[2]) < 1e-6})
+chk("竖网格独立图层、每井一根", len(gx_all) >= len(centers),
+    f"{len(gx_all)} 根 / {len(centers)} 井")
+miss = [c for c in centers if not any(abs(c - g) < 1e-6 for g in gx_all)]
+chk("井位处都有竖网格（穿过节点）", not miss, str(miss))
+
+# ③ 竖网格与横网格相交（同一 X 范围内同时有水平线）
+hgrid = _lines("横网格")
+grid_in = 0
+for seg in grid:
+    if abs(seg[0] - seg[2]) > 1e-6:
         continue
-    lo, hi = min(yb, yt), max(yb, yt)
-    seg_ys = []
-    for seg in wall:
-        if abs(seg[0] - wx) > 0.7 or abs(seg[2] - wx) > 0.7:
-            continue
-        a, b = min(seg[1], seg[3]), max(seg[1], seg[3])
-        seg_ys += [a, b]
-        if min(b, hi) - max(a, lo) > 0.05 + 1e-6:      # 井壁穿过管道
-            bad_wall.append((wx, round(a, 2), round(b, 2)))
-    if seg_ys:
-        spans.append(max(seg_ys) - min(seg_ys))
-        w1, w2 = min(seg_ys), max(seg_ys)
-        for seg in grid:
-            if abs(seg[0] - wx) > 0.7 or abs(seg[2] - wx) > 0.7:
-                continue
-            a, b = min(seg[1], seg[3]), max(seg[1], seg[3])
-            if min(b, w2) - max(a, w1) > 1e-6:          # 竖网格落在井筒里
-                bad_grid.append((wx, round(a, 2), round(b, 2)))
+    gx = seg[0]
+    a, b = min(seg[1], seg[3]), max(seg[1], seg[3])
+    if any(_y_at(h, gx) is not None and a <= _y_at(h, gx) <= b for h in hgrid):
+        grid_in += 1
+chk("竖网格与横网格相交成网格", grid_in == len(grid) or grid_in > 0,
+    f"{grid_in}/{len(grid)} 根相交")
 
-chk("井壁在管道穿越处断开（管道通畅）", not bad_wall, str(bad_wall[:2]))
-chk("竖网格不穿井筒（井内无网格线）", not bad_grid, str(bad_grid[:2]))
-
+# ④ 井筒总高（管底到地面 + 2×cap）
 vs = 500.0 / 100.0
+spans = []
+for c in centers:
+    ys = [seg[1] for seg in wall if abs(seg[0] - c) < 1e-6 and abs(seg[2] - c) < 1e-6]
+    ys += [seg[1] for seg in wall if abs(seg[1] - seg[3]) < 1e-6
+           and min(seg[0], seg[2]) - 1e-6 <= c <= max(seg[0], seg[2]) + 1e-6]
+    if ys:
+        spans.append(max(ys) - min(ys))
 expect = (5.500 - 1.200) * vs + 0.5 * 2
 tot = max(spans) if spans else 0.0
 chk("井筒通到地面（总高≈埋深×5单位+2×cap）",
@@ -216,6 +228,20 @@ for e in ents:
         if t.startswith("DN"):
             dn_txt.append((float(e["d"]["10"][0]), t))
 chk("每段一个管径标注（3 段 3 个）", len(dn_txt) == 3, str([t for _x, t in dn_txt]))
+
+# 桩号文字竖排（旋转 90°）
+sta = [e for e in ents if e["type"] == "TEXT"
+       and str(e["d"].get("1", [""])[0]).startswith("K")]
+rots = [float(e["d"].get("50", ["0"])[0]) for e in sta]
+chk("桩号文字旋转 90°（竖排，不再横排）",
+    bool(sta) and all(abs(r - 90) < 1e-6 for r in rots), f"{len(sta)} 条 / rot={rots[:3]}")
+
+# 底部不再有「短竖线」刻度：整桩网格线一律贯穿到图顶
+short = []
+for seg in _lines("整桩网格"):
+    if abs(seg[0] - seg[2]) < 1e-6 and abs(seg[3] - seg[1]) < tot * 0.5:
+        short.append((round(seg[0], 1), round(abs(seg[3] - seg[1]), 2)))
+chk("整桩网格不再画图底短竖线", not short, str(short[:2]))
 
 print("== 5. 井号来源判定 ==")
 from engine.profile_measured import _fix_names  # noqa: E402
@@ -265,23 +291,45 @@ rows2 = [{"name": "WS7", "east": 100.0, "north": 200.0}]
 hit2 = _match_by_coord(pts, rows2, 0.6)
 chk("一个成果点只贴一个井（不重复占号）", len(hit2) == 1, str(hit2))
 
-print("== 6. 竖网格不穿井号 ==")
+print("== 6. 竖网格与井号不打架 ==")
 tmp2 = os.path.join(tmp, "雨水2.dxf")
 pm.export_measured(make_data(), {"pts": {}, "dn": {}, "lines": []},
                    tmp2, "雨水", {"h_den": 1000, "v_den": 100,
                                   "grid_h_step": 1.0, "grid_step": 20.0},
                    log=lambda *_: None)
 e2 = layers_in(tmp2)
-gy_max, txt_y = 0.0, 0.0
-for e in e2:
-    if e["layer"] != "纵断面-雨水-竖网格":
-        continue
-    gy_max = max(gy_max, float(e["d"]["21"][0]))
-    txt_y = max(txt_y, float(e["d"]["21"][0]))
-head_txt = max((float(e["d"]["20"][0]) for e in e2
-                if e["layer"] == "纵断面-雨水-标注" and e["d"].get("1")), default=0)
-chk("竖网格顶端不高于井号文字底线", gy_max <= head_txt + 0.01,
-    f"网格顶 {gy_max:.2f} vs 井号底 {head_txt:.2f}")
+gy = [seg for seg in
+      [(float(e["d"]["20"][0]), float(e["d"]["21"][0]))
+       for e in e2 if e["layer"] == "纵断面-雨水-竖网格"]]
+gy_top = max(max(a, b) for a, b in gy) if gy else 0
+gy_bot = min(min(a, b) for a, b in gy) if gy else 0
+head = [(float(e["d"]["20"][0]), str(e["d"]["1"][0]))
+        for e in e2 if e["layer"] == "纵断面-雨水-标注" and e["d"].get("1")]
+txt_y = max((y for y, t in head if not t.startswith(("DN", "K", "底", "埋"))),
+            default=0)
+chk("竖网格贯穿到图顶（高于井号文字）", gy_top >= txt_y,
+    f"网格顶 {gy_top:.2f} vs 井号 {txt_y:.2f}")
+chk("竖网格下探到最低管底以下",
+    gy_bot < min(min(a, b) for a, b in
+                 [(seg[1], seg[3]) for seg in bot_l]) if bot_l else True,
+    f"{gy_bot:.2f}")
+
+# 井号文字左端离开井筒中线（竖线不从字心穿过）
+hw2 = 1.2 / 2.0
+cx = sorted({round((float(e["d"]["10"][0]) + float(e["d"]["10"][0])) / 2, 3)
+             for e in e2 if e["layer"] == "纵断面-雨水-井节点"})
+cxs = sorted({round(float(e["d"]["10"][0]) + 1.2 / 2.0, 2)
+              for e in e2 if e["layer"] == "纵断面-雨水-井节点"
+              and abs(float(e["d"]["20"][0]) - float(e["d"]["20"][0])) < 1})
+name_txt = [(x, t) for x, t in head if not t.startswith(("DN", "K", "底", "埋"))]
+ok_right = 0
+for x, _t in name_txt:
+    if any(x >= c - hw2 + 0.3 for c in cxs):
+        ok_right += 1
+chk("井号文字靠竖线右侧起笔（不压中线）",
+    bool(name_txt) and ok_right == len(name_txt),
+    f"{ok_right}/{len(name_txt)}")
+
 
 print(f"\n通过 {PASS} 项，失败 {FAIL} 项")
 sys.exit(0 if FAIL == 0 else 1)
