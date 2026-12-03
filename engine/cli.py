@@ -77,7 +77,7 @@ def build_ctx(project_dir, report_pdf, licences, all_rtk=None, all_checks=None,
     log(f"  资料扫描：报告 {'✓' if files['report'] else '✗'}；"
         f"检查记录 {len(files['check_records'])}；检查报告 {len(files['check_report'])}；"
         f"证书 {len(files['certs'])}；原始记录 {len(files['raw_obs'])}；"
-        f"SHP {len(files['shp_files'])}")
+        f"GNSS控制 {len(files.get('gnss_control', []))}；SHP {len(files['shp_files'])}")
 
     ostatus = ocrmod.status()
     enable_ocr = bool(opt["enabled"] and ostatus["available"])
@@ -116,6 +116,24 @@ def build_ctx(project_dir, report_pdf, licences, all_rtk=None, all_checks=None,
                             "keys": {f"{r['name']}|{round(r['north'], 3)}|{round(r['east'], 3)}" for r in rs}})
     s = rtki.summary(rtk_recs)
     dates_all = sorted({r["dt"].date() for r in rtk_recs if r["dt"]})
+
+    # v3.7：GNSS-RTK 专项检查（碎部点重初始化/重合差 + 控制点 4.1.7）
+    from . import gnsscheck as gnssmod
+    gcfg = gnssmod.cfg_of(ocr_opt)
+    gnss = {"cfg": gcfg, "rtk": gnssmod.check_rtk(rtk_recs, gcfg), "ctrl": []}
+    for p in files.get("gnss_control", []):
+        try:
+            gnss["ctrl"].append(gnssmod.check_control(p, gcfg))
+        except Exception as e:  # noqa: BLE001
+            log(f"  [GNSS 控制数据检查失败] {os.path.basename(p)}: {e}")
+            gnss["ctrl"].append({"path": p, "items": [], "summary": {"n_bad": 1}, "error": str(e)})
+    if gnss["rtk"]["summary"]["n_checks"]:
+        log(f"  GNSS 重抽：{gnss['rtk']['summary']['n_checks']} 组，"
+            f"最大较差 {gnss['rtk']['summary']['max_d_mm']:.1f} mm；"
+            f"超 20 点未检区间 {gnss['rtk']['summary']['n_bad_span']} 处")
+    for c in gnss["ctrl"]:
+        log(f"  GNSS 控制数据：{os.path.basename(c.get('path', ''))} "
+            f"{c.get('summary', {}).get('n_pts', 0)} 点 / 问题 {c.get('summary', {}).get('n_bad', 0)} 项")
 
     checks = [docs.parse_check_record(p, ocr_max=opt["check_pages"] if enable_ocr else 0)
               for p in files["check_records"]]
@@ -194,7 +212,7 @@ def build_ctx(project_dir, report_pdf, licences, all_rtk=None, all_checks=None,
         "rtk": {"recs": rtk_recs, "summary": s, "files": rtk_by_file,
                 "keys": {f"{r['name']}|{round(r['north'], 3)}|{round(r['east'], 3)}" for r in rtk_recs}},
         "rtk_dates": max(dates_all) if dates_all else None,
-        "rtk_dates_all": dates_all,
+        "rtk_dates_all": dates_all, "gnss": gnss,
         "pro_times": pro_times,
         "all_rtk": [{"dir": d, "name": n, "keys": k, "summary": sm}
                     for d, n, k, sm in (all_rtk or [])],
@@ -301,7 +319,7 @@ def run(root, out_dir=None, ocr_opt=None):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="地下管线跟踪测量成果质量检查（v3.5.2 数据源/底标高增强版）")
+    ap = argparse.ArgumentParser(description="地下管线跟踪测量成果质量检查（v3.7 GNSS 专项版）")
     ap.add_argument("path", nargs="?", default=".", help="项目文件夹或根目录")
     ap.add_argument("-o", "--out", default=None, help="意见书输出目录")
     ap.add_argument("--no-ocr", action="store_true", help="关闭扫描件识别")
@@ -311,11 +329,55 @@ def main():
     ap.add_argument("--no-dxf", action="store_true", help="不导出问题图层 DXF")
     ap.add_argument("--dxf-texth", type=float, default=1.2,
                     help="DXF 注记字高（图面单位米，默认 1.2）")
+    ap.add_argument("--check-sep", default="-", help="检查点后缀分隔符（默认 -，如 -J）")
+    ap.add_argument("--check-mark", default="J", help="检查点标识字母（默认 J，大小写不敏感）")
+    ap.add_argument("--rtk-limit-cm", type=float, default=8.0, help="RTK 检查点重合差限差 cm（默认 8）")
+    ap.add_argument("--rtk-span", type=int, default=20, help="连续测定点数上限（默认 20）")
+    ap.add_argument("--ctrl-delim", default="", help="控制数据分隔符（默认任意空白，可填 , 等）")
+    ap.add_argument("--ctrl-plane-mm", type=float, default=20.0, help="4 组平面点位较差限差 mm")
+    ap.add_argument("--ctrl-repeat-mm", type=float, default=30.0, help="重复抽样检查较差限差 mm")
+    ap.add_argument("--ctrl-edge-den", type=float, default=500.0, help="边长较差分母（1/(2×den)×d）")
+    ap.add_argument("--ctrl-angle-sec", type=float, default=60.0, help="角度较差限差秒")
+    ap.add_argument("--profile-dxf", default=None, help="主管走向 DXF：仅导出实测纵断面后退出")
+    ap.add_argument("--profile-data", default=None, help="成果数据库目录（SHP 所在，留空取项目根目录）")
+    ap.add_argument("--profile-out", default=None, help="纵断面 DXF 输出路径（自动加雨/污后缀）")
+    ap.add_argument("--profile-hden", type=float, default=1000.0, help="横向比例分母（默认 1000）")
+    ap.add_argument("--profile-vden", type=float, default=100.0, help="纵向比例分母（默认 100）")
+    ap.add_argument("--profile-node-w", type=float, default=1.2, help="纵断节点（井）宽")
+    ap.add_argument("--profile-node-h", type=float, default=1.0, help="纵断节点（井）高")
+    ap.add_argument("--profile-node-cap", type=float, default=0.5, help="纵断节点上下出头")
+    ap.add_argument("--profile-texth", type=float, default=2.5, help="纵断面注记字高")
+    ap.add_argument("--profile-grid-step", type=float, default=20.0, help="整桩竖向网格间距（米）")
+    ap.add_argument("--profile-hgrid", type=float, default=1.0, help="横向高程网格间距（米，默认 1）")
+    ap.add_argument("--profile-join-gap", type=float, default=10.0,
+                    help="两段管首尾间距 ≤ 此值则连绘为一段，> 此值才分段（米，默认 10）")
     ap.add_argument("-v", "--verbose", action="store_true", help="逐页显示识别进度")
     a = ap.parse_args()
+
+    if a.profile_dxf:
+        from . import profile_measured as pmod
+        opt = {"h_den": a.profile_hden, "v_den": a.profile_vden,
+               "node_w": a.profile_node_w, "node_h": a.profile_node_h,
+               "node_cap": a.profile_node_cap, "text_h": a.profile_texth,
+               "grid_step": a.profile_grid_step, "grid_h_step": a.profile_hgrid,
+               "join_gap": a.profile_join_gap}
+        base = os.path.splitext(a.profile_out or a.profile_dxf)[0]
+        data_dir = a.profile_data or os.path.dirname(os.path.abspath(a.profile_dxf))
+        res = pmod.run(a.profile_dxf, data_dir,
+                       base + "_雨水实测纵断面.dxf",
+                       base + "_污水实测纵断面.dxf", opt)
+        for k, v in res.items():
+            print(f"{k}：{v['chains']} 段 / {v['nodes']} 井 → {v['path']}"
+                  f"（横竖比例 {v['scale']}）")
+        return 0
     opt = {"enabled": not a.no_ocr, "dpi": a.dpi, "cert_pages": a.cert_pages,
            "check_pages": a.check_pages, "verbose": a.verbose,
-           "dxf": not a.no_dxf, "dxf_texth": a.dxf_texth}
+           "dxf": not a.no_dxf, "dxf_texth": a.dxf_texth,
+           "gnss_check_sep": a.check_sep, "gnss_check_mark": a.check_mark,
+           "gnss_rtk_limit_cm": a.rtk_limit_cm, "gnss_rtk_max_span": a.rtk_span,
+           "gnss_ctrl_delim": a.ctrl_delim, "gnss_ctrl_plane_mm": a.ctrl_plane_mm,
+           "gnss_ctrl_repeat_mm": a.ctrl_repeat_mm, "gnss_ctrl_edge_den": a.ctrl_edge_den,
+           "gnss_ctrl_angle_sec": a.ctrl_angle_sec}
     run(os.path.abspath(a.path), a.out, opt)
 
 

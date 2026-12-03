@@ -23,7 +23,7 @@ else:
 if BASE not in sys.path:
     sys.path.insert(0, BASE)
 
-from engine import cli, ocr as ocrmod, shpio, wordrep, rpt  # noqa: E402
+from engine import cli, ocr as ocrmod, shpio, wordrep, rpt, gnsscheck, profile_dxf, profile_measured  # noqa: E402
 from engine import geom as geommod  # noqa: E402
 from engine import __version__  # noqa: E402
 from engine.view3d import CanvasView  # noqa: E402
@@ -48,6 +48,7 @@ class App:
         self.out_dir = None
         self.report = None
         self.clashes = []           # 撞管检测结果
+        self.gnss_result = None     # GNSS 专项检查结果
         self.sel_line = None        # 当前选中的管线段
         self._shp = None            # 当前项目的 SHP 数据
         self._shp_dir = ""
@@ -155,15 +156,21 @@ class App:
         self.tab_issue = ttk.Frame(nb)
         self.tab_view = ttk.Frame(nb)
         self.tab_stat = ttk.Frame(nb)
+        self.tab_gnss = ttk.Frame(nb)
+        self.tab_profile = ttk.Frame(nb)
         self.tab_log = ttk.Frame(nb)
         nb.add(self.tab_issue, text="检查与问题")
         nb.add(self.tab_view, text="图形与核查")
         nb.add(self.tab_stat, text="数据概览")
+        nb.add(self.tab_gnss, text="GNSS专项")
+        nb.add(self.tab_profile, text="纵断面导出")
         nb.add(self.tab_log, text="运行日志")
 
         self._build_issue_tab()
         self._build_view_tab()
         self._build_stat_tab()
+        self._build_gnss_tab()
+        self._build_profile_tab()
         self._build_log_tab()
 
     # ── 页1：项目 + 问题 ──
@@ -511,6 +518,353 @@ class App:
         self.txt.tag_configure("err", foreground="#f48771")
         self.txt.tag_configure("dim", foreground="#8a8a8a")
 
+    # ── 页5：GNSS 专项（v3.7）──
+    def _build_gnss_tab(self):
+        top = ttk.LabelFrame(self.tab_gnss, text="参数（后缀 / 分隔符 / 限差均可自定义）")
+        top.pack(fill="x", padx=8, pady=(8, 4))
+
+        r0 = ttk.Frame(top)
+        r0.pack(fill="x", padx=8, pady=(6, 2))
+        ttk.Label(r0, text="原始数据目录", width=13).pack(side="left")
+        self.var_gnss_dir = tk.StringVar()
+        ttk.Entry(r0, textvariable=self.var_gnss_dir, font=FONT_S).pack(
+            side="left", fill="x", expand=True, padx=4)
+        ttk.Button(r0, text="浏览…", width=7, command=self.pick_gnss_dir).pack(side="left")
+
+        r1 = ttk.Frame(top)
+        r1.pack(fill="x", padx=8, pady=2)
+        ttk.Label(r1, text="控制数据文件", width=13).pack(side="left")
+        self.var_gnss_ctrl = tk.StringVar()
+        ttk.Entry(r1, textvariable=self.var_gnss_ctrl, font=FONT_S).pack(
+            side="left", fill="x", expand=True, padx=4)
+        ttk.Button(r1, text="浏览…", width=7, command=self.pick_gnss_ctrl).pack(side="left")
+
+        r2 = ttk.Frame(top)
+        r2.pack(fill="x", padx=8, pady=2)
+        ttk.Label(r2, text="检查点后缀", width=13).pack(side="left")
+        self.var_gnss_sep = tk.StringVar(value="-")
+        self.var_gnss_mark = tk.StringVar(value="J")
+        ttk.Entry(r2, textvariable=self.var_gnss_sep, width=3).pack(side="left")
+        ttk.Label(r2, text="分隔符  标识", style="Hint.TLabel").pack(side="left", padx=3)
+        ttk.Entry(r2, textvariable=self.var_gnss_mark, width=5).pack(side="left")
+        self.lbl_gnss_sfx = ttk.Label(r2, text="→ -J", foreground="#1a3a6b")
+        self.lbl_gnss_sfx.pack(side="left", padx=6)
+        for var in (self.var_gnss_sep, self.var_gnss_mark):
+            var.trace_add("write", self._gnss_suffix_preview)
+
+        ttk.Label(r2, text="  重合差限差", style="Hint.TLabel").pack(side="left")
+        self.var_gnss_limit = tk.StringVar(value="8")
+        ttk.Spinbox(r2, textvariable=self.var_gnss_limit, width=5,
+                    from_=0.1, to=100, increment=0.5).pack(side="left", padx=3)
+        ttk.Label(r2, text="cm", style="Hint.TLabel").pack(side="left")
+        ttk.Label(r2, text="  连续点数上限", style="Hint.TLabel").pack(side="left")
+        self.var_gnss_span = tk.StringVar(value="20")
+        ttk.Spinbox(r2, textvariable=self.var_gnss_span, width=5,
+                    from_=1, to=200).pack(side="left", padx=3)
+        ttk.Label(r2, text="点", style="Hint.TLabel").pack(side="left")
+
+        r3 = ttk.Frame(top)
+        r3.pack(fill="x", padx=8, pady=(2, 6))
+        ttk.Label(r3, text="控制数据分隔符", width=13).pack(side="left")
+        self.var_gnss_delim = tk.StringVar(value="")
+        ttk.Entry(r3, textvariable=self.var_gnss_delim, width=6).pack(side="left")
+        ttk.Label(r3, text="（留空=任意空白；也可填 , 或 \\t）",
+                  style="Hint.TLabel").pack(side="left")
+        ttk.Label(r3, text="  4组较差", style="Hint.TLabel").pack(side="left")
+        self.var_gnss_plane = tk.StringVar(value="20")
+        ttk.Entry(r3, textvariable=self.var_gnss_plane, width=5).pack(side="left", padx=3)
+        ttk.Label(r3, text="mm  重抽较差", style="Hint.TLabel").pack(side="left")
+        self.var_gnss_repeat = tk.StringVar(value="30")
+        ttk.Entry(r3, textvariable=self.var_gnss_repeat, width=5).pack(side="left", padx=3)
+        ttk.Label(r3, text="mm  边长分母", style="Hint.TLabel").pack(side="left")
+        self.var_gnss_den = tk.StringVar(value="500")
+        ttk.Entry(r3, textvariable=self.var_gnss_den, width=5).pack(side="left", padx=3)
+        ttk.Label(r3, text="  角度限差", style="Hint.TLabel").pack(side="left")
+        self.var_gnss_angle = tk.StringVar(value="60")
+        ttk.Entry(r3, textvariable=self.var_gnss_angle, width=5).pack(side="left", padx=3)
+        ttk.Label(r3, text="″", style="Hint.TLabel").pack(side="left")
+
+        r4 = ttk.Frame(top)
+        r4.pack(fill="x", padx=8, pady=(0, 6))
+        self.btn_gnss_run = ttk.Button(r4, text="运行 GNSS 专项检查", width=20,
+                                       style="Run.TButton", command=self.run_gnss)
+        self.btn_gnss_run.pack(side="left")
+        self.btn_gnss_csv = ttk.Button(r4, text="导出明细 CSV", width=14,
+                                       state="disabled", command=self.export_gnss_csv)
+        self.btn_gnss_csv.pack(side="left", padx=6)
+        ttk.Label(r4, text="检查结果同时并入「开始检查」生成的审核意见书",
+                  style="Hint.TLabel").pack(side="left", padx=8)
+
+        cols = ("kind", "obj", "val", "lim", "res", "detail")
+        self.tv_gnss = ttk.Treeview(self.tab_gnss, columns=cols, show="headings", height=15)
+        for c, t, w in (("kind", "类别", 100), ("obj", "对象 / 点名", 150),
+                        ("val", "实测", 200), ("lim", "限值", 110),
+                        ("res", "判定", 70), ("detail", "依据 / 说明", 460)):
+            self.tv_gnss.heading(c, text=t)
+            self.tv_gnss.column(c, width=w, anchor="center" if c in ("res", "lim") else "w",
+                                stretch=(c == "detail"))
+        vs = ttk.Scrollbar(self.tab_gnss, orient="vertical", command=self.tv_gnss.yview)
+        self.tv_gnss.configure(yscrollcommand=vs.set)
+        vs.pack(side="right", fill="y")
+        self.tv_gnss.pack(fill="both", expand=True, padx=8, pady=4)
+        for tag, col in (("OK", "#1b5e20"), ("A", "#b00020"), ("B", "#a15c00"),
+                         ("C", "#0d47a1"), ("MANUAL", "#4a4f57")):
+            self.tv_gnss.tag_configure(tag, foreground=col)
+        self.txt_gnss = tk.Text(self.tab_gnss, height=6, wrap="word", font=FONT_S,
+                                bg="#f7f9fb", relief="flat", padx=8, pady=6)
+        self.txt_gnss.pack(fill="x", padx=8, pady=(0, 6))
+
+    def _gnss_suffix_preview(self, *_a):
+        self.lbl_gnss_sfx.configure(text="→ " + self.var_gnss_sep.get() + self.var_gnss_mark.get())
+
+    def pick_gnss_dir(self):
+        d = filedialog.askdirectory(title="选择 GNSS 原始记录目录",
+                                    initialdir=self.var_gnss_dir.get() or self.var_dir.get() or ".")
+        if d:
+            self.var_gnss_dir.set(os.path.normpath(d))
+
+    def pick_gnss_ctrl(self):
+        p = filedialog.askopenfilename(title="选择 GNSS 控制测量数据",
+                                       filetypes=[("文本/CSV", "*.txt *.csv"), ("全部", "*.*")])
+        if p:
+            self.var_gnss_ctrl.set(os.path.normpath(p))
+
+    # ── 页5：实测主管纵断面导出 ──
+    def _build_profile_tab(self):
+        top = ttk.LabelFrame(self.tab_profile,
+            text="实测主管纵断面（主管走向 DXF + 成果数据库；雨污各一份，段间≤阈值连绘）")
+        top.pack(fill="x", padx=8, pady=(8, 4))
+
+        r0 = ttk.Frame(top)
+        r0.pack(fill="x", padx=8, pady=(6, 2))
+        ttk.Label(r0, text="主管走向 DXF", width=13).pack(side="left")
+        self.var_prof_align = tk.StringVar()
+        ttk.Entry(r0, textvariable=self.var_prof_align, font=FONT_S).pack(
+            side="left", fill="x", expand=True, padx=4)
+        ttk.Button(r0, text="浏览…", width=7,
+                   command=self.pick_prof_align).pack(side="left")
+
+        r1 = ttk.Frame(top)
+        r1.pack(fill="x", padx=8, pady=2)
+        ttk.Label(r1, text="成果数据库", width=13).pack(side="left")
+        self.var_prof_data = tk.StringVar()
+        ttk.Entry(r1, textvariable=self.var_prof_data, font=FONT_S).pack(
+            side="left", fill="x", expand=True, padx=4)
+        ttk.Button(r1, text="浏览…", width=7,
+                   command=self.pick_prof_data).pack(side="left")
+        ttk.Label(r1, text="（SHP 所在目录，留空自动取项目根目录）",
+                  style="Hint.TLabel").pack(side="left", padx=6)
+
+        r2 = ttk.Frame(top)
+        r2.pack(fill="x", padx=8, pady=2)
+        ttk.Label(r2, text="横向比例", style="Hint.TLabel").pack(side="left")
+        ttk.Label(r2, text="1:").pack(side="left")
+        self.var_prof_hden = tk.StringVar(value="1000")
+        ttk.Entry(r2, textvariable=self.var_prof_hden, width=6).pack(side="left", padx=3)
+        ttk.Label(r2, text="纵向比例", style="Hint.TLabel").pack(side="left", padx=(10, 0))
+        ttk.Label(r2, text="1:").pack(side="left")
+        self.var_prof_vden = tk.StringVar(value="100")
+        ttk.Entry(r2, textvariable=self.var_prof_vden, width=6).pack(side="left", padx=3)
+        ttk.Label(r2, text="（竖向夸张自动=横向分母/纵向分母）",
+                  style="Hint.TLabel").pack(side="left", padx=6)
+
+        r3 = ttk.Frame(top)
+        r3.pack(fill="x", padx=8, pady=2)
+        for label, var, w, d in (("井宽", "var_prof_nw", 4, "1.2"),
+                                 ("井高", "var_prof_nh", 4, "1.0"),
+                                 ("出头", "var_prof_cap", 4, "0.5"),
+                                 ("字高", "var_prof_th", 4, "2.5")):
+            ttk.Label(r3, text=label, style="Hint.TLabel").pack(side="left")
+            setattr(self, var, tk.StringVar(value=d))
+            ttk.Entry(r3, textvariable=getattr(self, var), width=w).pack(side="left", padx=3)
+        ttk.Label(r3, text="（井筒自管底贯通至地面，四边成框）",
+                  style="Hint.TLabel").pack(side="left", padx=8)
+
+        r3b = ttk.Frame(top)
+        r3b.pack(fill="x", padx=8, pady=2)
+        ttk.Label(r3b, text="整桩间距", style="Hint.TLabel").pack(side="left")
+        self.var_prof_step = tk.StringVar(value="20")
+        ttk.Entry(r3b, textvariable=self.var_prof_step, width=5).pack(side="left", padx=3)
+        ttk.Label(r3b, text="m", style="Hint.TLabel").pack(side="left")
+
+        ttk.Label(r3b, text="横网格间距", style="Hint.TLabel").pack(side="left", padx=(10, 0))
+        self.var_prof_hgrid = tk.StringVar(value="1")
+        ttk.Entry(r3b, textvariable=self.var_prof_hgrid, width=5).pack(side="left", padx=3)
+        ttk.Label(r3b, text="m", style="Hint.TLabel").pack(side="left")
+
+        ttk.Label(r3b, text="分段间隔", style="Hint.TLabel").pack(side="left", padx=(10, 0))
+        self.var_prof_gap = tk.StringVar(value="10")
+        ttk.Entry(r3b, textvariable=self.var_prof_gap, width=5).pack(side="left", padx=3)
+        ttk.Label(r3b, text="m（两段管首尾间距≤此值连绘成一段，>此值才分段）",
+                  style="Hint.TLabel").pack(side="left", padx=3)
+
+        r4 = ttk.Frame(top)
+        r4.pack(fill="x", padx=8, pady=(2, 6))
+        ttk.Button(r4, text="导出实测纵断面 DXF（雨水+污水）", width=30,
+                   style="Run.TButton", command=self.run_profile).pack(side="left")
+        ttk.Label(r4, text="图层：纵断面-雨/污-{管底,管顶,地面线,井节点,竖网格,横网格,整桩网格,标注}",
+                  style="Hint.TLabel").pack(side="left", padx=8)
+
+        self.txt_prof = tk.Text(self.tab_profile, height=8, wrap="word", font=FONT_S,
+                                bg="#f7f9fb", relief="flat", padx=8, pady=6)
+        self.txt_prof.pack(fill="both", expand=True, padx=8, pady=4)
+
+    def pick_prof_align(self):
+        p = filedialog.askopenfilename(title="选择主管走向 DXF",
+                                       filetypes=[("DXF", "*.dxf"), ("全部", "*.*")],
+                                       initialdir=self.var_dir.get() or ".")
+        if p:
+            self.var_prof_align.set(os.path.normpath(p))
+
+    def pick_prof_data(self):
+        p = filedialog.askdirectory(title="选择成果数据库目录（SHP 所在文件夹）",
+                                    initialdir=self.var_dir.get() or ".")
+        if p:
+            self.var_prof_data.set(os.path.normpath(p))
+
+    def run_profile(self):
+        align = self.var_prof_align.get().strip().strip('"')
+        if not align or not os.path.isfile(align):
+            messagebox.showwarning("提示", "请先选择主管走向 DXF")
+            return
+        data_dir = (self.var_prof_data.get().strip().strip('"')
+                    or self.var_dir.get()
+                    or os.path.dirname(align))
+        opt = {
+            "h_den": self._numval(self.var_prof_hden, 1000.0),
+            "v_den": self._numval(self.var_prof_vden, 100.0),
+            "node_w": self._numval(self.var_prof_nw, 1.2),
+            "node_h": self._numval(self.var_prof_nh, 1.0),
+            "node_cap": self._numval(self.var_prof_cap, 0.5),
+            "text_h": self._numval(self.var_prof_th, 2.5),
+            "grid_step": self._numval(self.var_prof_step, 20.0),
+            "grid_h_step": self._numval(self.var_prof_hgrid, 1.0),
+            "join_gap": self._numval(self.var_prof_gap, 10.0),
+        }
+        out_dir = self.out_dir or os.path.join(os.path.dirname(align), "_纵断面导出")
+        os.makedirs(out_dir, exist_ok=True)
+        try:
+            base = os.path.splitext(os.path.basename(align))[0]
+            rain = os.path.join(out_dir, base + "_雨水实测纵断面.dxf")
+            sew = os.path.join(out_dir, base + "_污水实测纵断面.dxf")
+            res = profile_measured.run(align, data_dir, rain, sew, opt, self.log)
+            lines = [f"{k}：{v['chains']} 段 / {v['nodes']} 井 → {v['path']}"
+                     for k, v in res.items()]
+            self.txt_prof.delete("1.0", "end")
+            self.txt_prof.insert("end", "导出完成\n" + "\n".join(lines) + "\n")
+            self.log("实测纵断面 DXF 导出完成：" + "；".join(lines))
+            messagebox.showinfo("完成", "雨水/污水实测纵断面 DXF 已导出（段间≤阈值自动连绘）")
+        except Exception as e:  # noqa: BLE001
+            self.txt_prof.delete("1.0", "end")
+            self.txt_prof.insert("end", f"导出失败：{e}\n")
+            self.log(f"实测纵断面导出失败：{e}")
+            messagebox.showerror("错误", str(e))
+
+    def _numval(self, var, default):
+        try:
+            return float(var.get())
+        except (TypeError, ValueError):
+            return default
+
+    def _gnss_opt(self):
+        return {
+            "gnss_check_sep": self.var_gnss_sep.get(),
+            "gnss_check_mark": self.var_gnss_mark.get(),
+            "gnss_rtk_limit_cm": self._numval(self.var_gnss_limit, 8.0),
+            "gnss_rtk_max_span": self._numval(self.var_gnss_span, 20),
+            "gnss_ctrl_delim": self.var_gnss_delim.get(),
+            "gnss_ctrl_plane_mm": self._numval(self.var_gnss_plane, 20.0),
+            "gnss_ctrl_repeat_mm": self._numval(self.var_gnss_repeat, 30.0),
+            "gnss_ctrl_edge_den": self._numval(self.var_gnss_den, 500.0),
+            "gnss_ctrl_angle_sec": self._numval(self.var_gnss_angle, 60.0),
+        }
+
+    def run_gnss(self):
+        if self.running:
+            return
+        d = self.var_gnss_dir.get().strip().strip('"')
+        if not d:
+            root = self.var_dir.get().strip().strip('"')
+            guess = os.path.join(root, "原始记录", "GPS") if root else ""
+            d = guess if os.path.isdir(guess) else root
+        if not d or not os.path.isdir(d):
+            messagebox.showwarning("目录无效", "请选择 GNSS 原始记录目录。")
+            return
+        self.var_gnss_dir.set(os.path.normpath(d))
+        self.btn_gnss_run.configure(state="disabled", text="检查中…")
+        self.var_status.set("GNSS 专项检查中…")
+        threading.Thread(target=self._gnss_work, args=(d, self._gnss_opt()),
+                         daemon=True).start()
+
+    def _gnss_work(self, d, opt):
+        try:
+            res = gnsscheck.run(d, opt)
+            cp = self.var_gnss_ctrl.get().strip().strip('"')
+            if cp and os.path.isfile(cp):
+                res["ctrl_files"] = [cp]
+                res["ctrl"] = [gnsscheck.check_control(
+                    gnsscheck.load_control(cp, opt), opt)]
+            self.q.put(("gnss_done", res))
+        except Exception:  # noqa: BLE001
+            self.q.put(("gnss_err", traceback.format_exc()))
+
+    def fill_gnss(self, res):
+        self.gnss_result = res
+        self.tv_gnss.delete(*self.tv_gnss.get_children())
+        r = res["rtk"]
+        for p in r["pairs"]:
+            val = (f"{p['d_mm']:.1f} mm（ΔN {p['dN_mm']:+.1f} / ΔE {p['dE_mm']:+.1f} mm）")
+            gap = f"{p['dt_min']:.0f} min" if p.get("dt_min") is not None else "—"
+            self.tv_gnss.insert("", "end", values=(
+                "检查点重合差", p["check"], val, f"≤{r['limit_mm']:.0f} mm",
+                "OK" if p["pass"] else "A",
+                f"上一点 {p['base']}；间隔 {gap}；高程差 {p['dh_m']:+.3f} m"),
+                tags=("OK" if p["pass"] else "A",))
+        for s in r["spans"]:
+            self.tv_gnss.insert("", "end", values=(
+                "重初始化间隔", s["label"], f"{s['count']} 点",
+                f"≤{r['max_span']} 点", "OK" if s["pass"] else "B",
+                f"{s['from']} → {s['to']}"), tags=("OK" if s["pass"] else "B",))
+        for c in res["ctrl"]:
+            base = os.path.basename(c.get("path", ""))
+            for it in c.get("items", []):
+                lv = it["level"]
+                self.tv_gnss.insert("", "end", values=(
+                    "控制-" + it["kind"], f"{base} {it['name']}", it["value"], it["limit"],
+                    lv, it["detail"]), tags=(lv,))
+        s = r["summary"]
+        lines = [f"RTK：{s['n']} 条记录 / {s['n_checks']} 组检查点 / 超限 {s['n_bad']} 组；"
+                 f"最大较差 {s['max_d_mm']:.1f} mm（限 {r['limit_mm']:.0f} mm）；"
+                 f"最长连续 {s['max_span']} 点，超限区间 {s['n_bad_span']} 处（限 {r['max_span']} 点）"]
+        for c in res["ctrl"]:
+            sm = c.get("summary", {})
+            lines.append(f"控制：{os.path.basename(c.get('path', ''))} — "
+                         f"{sm.get('n_pts', 0)} 点 / 抽样 {sm.get('n_checks', 0)} 点（{sm.get('ratio', 0):.0f}%）/"
+                         f"问题 {sm.get('n_bad', 0)} 项 / 4组较差最大 {sm.get('max_plane_mm', 0):.1f} mm")
+        lines.append("判定口径：OK 合格；A 必改（超重抽较差或控制点限差）；B 完善（连续点数超限）；"
+                     "MANUAL 需查外业手簿（初始化独立性、每组观测时长）。")
+        self.txt_gnss.delete("1.0", "end")
+        self.txt_gnss.insert("1.0", "\n".join(lines))
+        self.btn_gnss_csv.configure(state="normal")
+        self.btn_gnss_run.configure(state="normal", text="运行 GNSS 专项检查")
+        self.var_status.set("GNSS 专项检查完成")
+
+    def export_gnss_csv(self):
+        if not self.gnss_result:
+            return
+        d = self.out_dir or self.var_gnss_dir.get() or "."
+        p = filedialog.asksaveasfilename(title="导出 GNSS 检查明细",
+                                         defaultextension=".csv",
+                                         initialfile="GNSS专项检查明细.csv",
+                                         initialdir=d,
+                                         filetypes=[("CSV", "*.csv")])
+        if p:
+            try:
+                gnsscheck.write_csv(self.gnss_result, p)
+                self.var_status.set("已导出：" + p)
+            except Exception as e:  # noqa: BLE001
+                messagebox.showerror("导出失败", str(e))
+
     def _build_status(self):
         bar = ttk.Frame(self.root)
         bar.pack(fill="x", side="bottom", padx=12, pady=(0, 8))
@@ -565,6 +919,7 @@ class App:
                "dpi": int(self.var_dpi.get() or 300),
                "cert_pages": int(self.var_pages.get() or 6),
                "check_pages": 3, "report_pages": 2, "verbose": True}
+        opt.update(self._gnss_opt())   # GNSS 专项参数同步进入审核意见书
         threading.Thread(target=self._work, args=(d, opt), daemon=True).start()
 
     def _work(self, d, opt):
@@ -591,6 +946,13 @@ class App:
                     self.log(payload, tag)
                 elif kind == "done":
                     self.on_done(*payload)
+                elif kind == "gnss_done":
+                    self.fill_gnss(payload)
+                elif kind == "gnss_err":
+                    self.btn_gnss_run.configure(state="normal", text="运行 GNSS 专项检查")
+                    self.var_status.set("GNSS 检查出错")
+                    messagebox.showerror("GNSS 检查失败", "详见运行日志。")
+                    self.log(payload, "err")
                 elif kind == "error":
                     self.log(payload, "err")
                     self.var_status.set("出错")
@@ -1451,6 +1813,25 @@ def selftest(path, logfile):
                   f"SVG {os.path.getsize(svg) if os.path.exists(svg) else 0} B "
                   f"{'✓' if good9 else '✗'}")
                 if not good9:
+                    ok = False
+            # [11] 实测主管纵断面：主管走向 DXF + 成果 SHP → 雨污各一份
+            src_align = os.path.join(path, "主管走向.dxf")
+            data_dir = os.path.join(path, "_入库数据_解压")
+            if os.path.isfile(src_align):
+                try:
+                    dst_r = os.path.join(outdir, "_selftest_雨水实测纵断面.dxf")
+                    dst_s = os.path.join(outdir, "_selftest_污水实测纵断面.dxf")
+                    st = profile_measured.run(src_align, data_dir, dst_r, dst_s)
+                    good10 = (all(os.path.getsize(p) > 5000 for p in (dst_r, dst_s))
+                              and st["雨水"]["nodes"] > 0 and st["污水"]["nodes"] > 0)
+                    w(f"[11] 实测纵断面：雨水 {st['雨水']['nodes']} 井 / "
+                      f"污水 {st['污水']['nodes']} 井 → "
+                      f"{os.path.getsize(dst_r)} B / {os.path.getsize(dst_s)} B "
+                      f"{'✓' if good10 else '✗'}")
+                    if not good10:
+                        ok = False
+                except Exception:  # noqa: BLE001
+                    w("[11] 实测纵断面：\n" + traceback.format_exc())
                     ok = False
             r.destroy()
         except Exception:  # noqa: BLE001

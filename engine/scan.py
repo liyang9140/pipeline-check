@@ -136,6 +136,7 @@ def classify(project_dir):
     info = {
         "dir": project_dir, "report": None, "check_records": [], "check_report": [],
         "certs": [], "sketch": [], "maps": [], "survey": [], "raw_obs": [],
+        "gnss_control": [],
         "mdb": None, "shp_dir": None, "shp_files": [], "zip_files": [],
         "design": [], "licence": [],
         "photos": 0, "all_pdf": [], "word_reports": [], "extra_xls": [],
@@ -193,8 +194,18 @@ def classify(project_dir):
             elif low.endswith((".txt", ".csv")):
                 if "长度对比" in f or "统计" in f:
                     info.setdefault("extra_xls", []).append(p)
-                elif _is_raw_obs(p):
-                    info["raw_obs"].append(p)
+                else:
+                    # v3.7：GNSS 控制测量数据（H1-1/H1-M/H1-J）单独归类，
+                    # 否则会被误当成碎部点原始记录，污染点数与日期链。
+                    try:
+                        from . import gnsscheck
+                        is_ctrl = gnsscheck.looks_like_control(p)
+                    except Exception:  # noqa: BLE001
+                        is_ctrl = "控制" in f or "GNSS" in f.upper()
+                    if is_ctrl:
+                        info["gnss_control"].append(p)
+                    elif _is_raw_obs(p):
+                        info["raw_obs"].append(p)
             elif low.endswith((".jpg", ".jpeg", ".png")):
                 info["photos"] += 1
     for p in info["all_pdf"]:

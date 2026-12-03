@@ -19,6 +19,9 @@ HIDDEN = [
     "winrt.windows.media",
     "shapefile",
     "pymupdf",
+    "engine.gnsscheck",   # v3.7 显式声明，避免动态导入漏收
+    "engine.profile_dxf",  # v3.8 主管纵断面导出
+    "engine.profile_measured",  # v3.9 实测纵断面导出
 ]
 
 EXCLUDE = ["onnxruntime", "numpy", "matplotlib", "scipy", "pandas", "PIL",

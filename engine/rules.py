@@ -8,6 +8,7 @@ level: A 必改 / B 完善 / C 提示 / OK 通过 / MANUAL 人工复核
 """
 import datetime
 import math
+import os
 import re
 from collections import Counter, defaultdict
 
@@ -1317,13 +1318,109 @@ def r_metadata_consistency(ctx):
     return f
 
 
+# ══════════════════════════════════════════════════════════════
+# 七、v3.7 GNSS-RTK 专项：重初始化间隔 / 检查点重合差 / 控制点 4.1.7
+# ══════════════════════════════════════════════════════════════
+def r_gnss_rtk(ctx):
+    g = ctx.get("gnss") or {}
+    r = g.get("rtk") or {}
+    s = r.get("summary") or {}
+    if not s.get("n"):
+        return []
+    sfx = r.get("suffix", "-J")
+    lim = r.get("limit_mm", 80.0)
+    maxspan = r.get("max_span", 20)
+    f = []
+    if not s.get("n_checks"):
+        f.append(_f(MAN, "原始记录中未见重复检查点，重初始化与坐标重合差无法核验",
+                    f"共 {s['n']} 条观测，未找到后缀为“{sfx}”的检查点；"
+                    f"如现场使用了其他标识，请在界面「GNSS专项」中自定义后缀后重跑",
+                    "GNSS-RTK 作业规定（连续 20 点应重初始化并复测 1 点）",
+                    "核对原始手簿中重新初始化与重复观测记录，按实际后缀重跑专项检查",
+                    "原始记录"))
+        return f
+    ev = (f"共 {s['n']} 条记录 / {s['n_checks']} 组检查点（后缀“{sfx}”，与上一点比对）；"
+          f"最大重合差 {s['max_d_mm']:.1f} mm（限 {lim:.0f} mm）；"
+          f"北/东坐标较差分别见专项明细")
+    if s.get("n_bad"):
+        bad = [p for p in r["pairs"] if not p["pass"]]
+        ev += "；超限：" + "、".join(
+            f"{p['check']} {p['d_mm']:.1f} mm（ΔN {p['dN_mm']:+.1f} / ΔE {p['dE_mm']:+.1f}）"
+            for p in bad[:8])
+        f.append(_f(A, "GNSS-RTK 检查点坐标重合差超限", ev,
+                    "GNSS-RTK 作业规定（较差 ≤8 cm，超限应查明原因、剔除超限点并重测）",
+                    "复核超限点观测条件（固定解、PDOP、杆高、对中），剔除超限点后重新测量",
+                    "原始记录"))
+    else:
+        mx = max(r["pairs"], key=lambda p: p["d_mm"])
+        f.append(_f(OK, "GNSS-RTK 检查点坐标重合差满足要求",
+                    ev + f"；最大者 {mx['check']}：ΔN {mx['dN_mm']:+.1f} mm、"
+                         f"ΔE {mx['dE_mm']:+.1f} mm",
+                    "GNSS-RTK 作业规定（较差 ≤8 cm）", group="原始记录"))
+    if s.get("n_bad_span"):
+        badsp = [x for x in r["spans"] if not x["pass"]]
+        f.append(_f(B, "连续测定管线点超过规定数量，未见重新初始化复测记录",
+                    f"{len(badsp)} 处连续作业超限（上限 {maxspan} 点）："
+                    + "；".join(f"{x['label']} {x['count']} 点" for x in badsp[:8])
+                    + f"；最长 {s['max_span']} 点。检查点按后缀“{sfx}”识别",
+                    "GNSS-RTK 作业规定（每点一组数据，连续测定 20 点应重新初始化并验证 1 点）",
+                    "核实上述区间是否在现场重新初始化并复测；如已复测但点名标识不同，"
+                    "请在「GNSS专项」页自定义后缀后重跑；否则补做复测记录",
+                    "原始记录"))
+    else:
+        f.append(_f(OK, "重新初始化间隔符合连续 20 点要求",
+                    f"{len(r['spans'])} 个作业区间最长 {s['max_span']} 点（限 {maxspan} 点）",
+                    "GNSS-RTK 作业规定", group="原始记录"))
+    return f
+
+
+def r_gnss_control(ctx):
+    g = ctx.get("gnss") or {}
+    ctrls = g.get("ctrl") or []
+    if not ctrls:
+        return []
+    f, bads, oks, mans = [], [], [], []
+    for c in ctrls:
+        base = os.path.basename(c.get("path", ""))
+        for it in c.get("items", []):
+            row = (f"{base}：" if len(ctrls) > 1 else "") + \
+                  f"{it['name']} {it['kind']} {it['value']}（限 {it['limit']}）"
+            if it["level"] in ("A", "B"):
+                bads.append((it["level"], row, it["detail"]))
+            elif it["level"] == "OK":
+                oks.append(row)
+            else:
+                mans.append(row)
+    if bads:
+        lv = A if any(x[0] == A for x in bads) else B
+        f.append(_f(lv, "GNSS 平面控制测量成果不满足 4.1.7 技术要求",
+                    "；".join(x[1] for x in bads[:12]),
+                    "4.1.7-2~4；表4.1.7",
+                    "重新独立初始化观测或补做重复抽样检查，并复核边长/角度较差",
+                    "精度"))
+    if oks:
+        sm = ctrls[0].get("summary", {})
+        f.append(_f(OK, "GNSS 平面控制测量检查符合 4.1.7 要求",
+                    f"控制点 {sm.get('n_pts', 0)} 点，重复抽样 {sm.get('n_checks', 0)} 点"
+                    f"（{sm.get('ratio', 0):.0f}%），4 组平面较差最大 {sm.get('max_plane_mm', 0):.1f} mm；"
+                    + "；".join(oks[:6]),
+                    "4.1.7-2~4；表4.1.7（图根：边长相对较差 ≤1/1000×d、角度较差 ≤60″）",
+                    group="精度"))
+    if mans:
+        f.append(_f(MAN, "GNSS 控制测量部分要求需查外业手簿核实",
+                    "；".join(mans[:8]),
+                    "4.1.7-2（每点独立初始化 2 次、每组采集不少于 10 s）",
+                    "核对观测手簿中的初始化次数与每组观测时长记录", "精度"))
+    return f
+
+
 RULES = [
     r_documents, r_scan_quality, r_licence_no, r_instrument, r_coord_system, r_grade,
     r_date_chain, r_check_record_identity, r_summary_length, r_factor_table,
     r_result_table, r_attributes, r_topology, r_hydraulics, r_tracking_timeliness,
     r_raw_obs, r_precision, r_design_vs_check,
     r_data_source, r_backflow, r_bottom_elevation, r_near_point_conflict,
-    r_metadata_consistency,
+    r_metadata_consistency, r_gnss_rtk, r_gnss_control,
 ]
 
 

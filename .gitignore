@@ -3,8 +3,14 @@ __pycache__/
 *.py[cod]
 build/
 build3/
+build4/
+build5/
+build6/
 dist/
 dist3/
+dist4/
+dist5/
+dist6/
 *.spec
 _ocr_cache/
 _docx_cache/
