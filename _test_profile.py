@@ -179,6 +179,14 @@ a = d3["雨水"][0]["nodes"][1]["name"]
 b = d3["雨水"][1]["nodes"][0]["name"]
 chk("分叉井（同坐标）复用同一编号", a == b, f"{a} / {b}")
 
+d4 = {"雨水": [{"nodes": [{"x": 0, "y": 0, "name": "041083"},
+                          {"x": 10, "y": 0, "name": "041083"}]}],
+      "污水": [{"nodes": [{"x": 0, "y": 100, "name": "041186"},
+                          {"x": 10, "y": 100, "name": "041186"}]}]}
+_fix_names(d4, log=lambda *_: None)
+r = [n["name"] for n in d4["雨水"][0]["nodes"]] + [n["name"] for n in d4["污水"][0]["nodes"]]
+chk("雨污各自从 01 起编（不跨类续号）", r == ["YS01", "YS02", "WS01", "WS02"], str(r))
+
 print("== 6. 竖网格不穿井号 ==")
 tmp2 = os.path.join(tmp, "雨水2.dxf")
 pm.export_measured(make_data(), {"pts": {}, "dn": {}, "lines": []},

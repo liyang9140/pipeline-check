@@ -376,12 +376,13 @@ def _fix_names(out, log=print):
     if named and len(set(named)) / len(named) >= 0.6:
         return
     prefix = {"雨水": "YS", "污水": "WS"}
-    seen, k = {}, 0
+    seen = {}
     for kind, chs in out.items():
         pf = prefix.get(kind, "P")
+        k = 0
         for c in chs:
             for n in c["nodes"]:
-                key = (round(n["x"], 1), round(n["y"], 1))
+                key = (kind, round(n["x"], 1), round(n["y"], 1))
                 if key not in seen:
                     k += 1
                     seen[key] = f"{pf}{k:02d}"
