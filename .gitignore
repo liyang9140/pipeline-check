@@ -24,6 +24,11 @@ _prev*.py
 _prev*.svg
 _prev*.png
 _t_prof*
+_t_out*/
+_t_*.xlsx
+_snap_*.png
+~$*
+
 
 # ── 系统文件 ──
 Thumbs.db

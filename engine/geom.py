@@ -63,7 +63,7 @@ def color_of(d):
 
 def name_of(d):
     """管线点显示名：优先报告成果表回填的点号，其次 Exp_No，最后 GID 短码。"""
-    for k in ("_name", "Exp_No", "PointNo", "点号"):
+    for k in ("_name", "Name", "Exp_No", "PointNo", "点号"):
         v = d.get(k)
         if v:
             return str(v).strip()

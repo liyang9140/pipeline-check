@@ -22,6 +22,9 @@ HIDDEN = [
     "engine.gnsscheck",   # v3.7 显式声明，避免动态导入漏收
     "engine.profile_dxf",  # v3.8 主管纵断面导出
     "engine.profile_measured",  # v3.9 实测纵断面导出
+    "engine.mdbexp",            # v3.11 MDB 导出（ctypes 调 ODBC）
+    "engine.xlsxw",             # v3.11 xlsx 写入
+    "engine.wellrec",           # v3.11 窨井调查记录表
 ]
 
 EXCLUDE = ["onnxruntime", "numpy", "matplotlib", "scipy", "pandas", "PIL",

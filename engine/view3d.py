@@ -57,6 +57,7 @@ class CanvasView(tk.Frame):
         # 渲染缓存
         self._seg_xyz = []           # 扁平 [(e,n,z)]，段 i = 2i / 2i+1
         self._seg_meta = []          # [(color, gid, is_sel)]
+        self._seg_dia = []           # 每段管径（m），画管体用
         self._pt_xyz = []            # 管线点三维坐标（地面）
         self._pt_meta = []           # [(color, solid, gid)]
         self._pt_label = []          # 主标签
@@ -86,6 +87,8 @@ class CanvasView(tk.Frame):
         self.show_grid = True
         self.show_wells = True
         self.show_marks = True
+        # 3D 管体：按管径把管段画成有壁厚的圆管（v3.11 新增，默认开）
+        self.show_tube = True
 
         # 按类别显示：None=全部；否则只显示集合内的类别（如 {"YS","WS"}）
         self.visible_types = None
@@ -142,19 +145,22 @@ class CanvasView(tk.Frame):
 
     def _prep(self):
         """打平成渲染数组（只做一次）。"""
-        seg_xyz, seg_meta = [], []
+        seg_xyz, seg_meta, seg_dia = [], [], []
         for ln in self.lines:
             g = geom.geom_of(ln)
             zs = geom.zs_of(ln, len(g))
             col = geom.color_of(ln)
             gid = geom.gid(ln)
+            d = geom.dia(ln) / 1000.0 if geom.dia(ln) > 20 else (geom.dia(ln) or 0.0)
             for i in range(len(g) - 1):
                 z0, z1 = zs[i], zs[i + 1]
                 seg_xyz.append((g[i][0], g[i][1], z0 if z0 is not None else 0.0))
                 seg_xyz.append((g[i + 1][0], g[i + 1][1], z1 if z1 is not None else 0.0))
                 seg_meta.append((col, gid, ln))
+                seg_dia.append(d)
         self._seg_xyz = seg_xyz
         self._seg_meta = seg_meta
+        self._seg_dia = seg_dia
         self._nseg = len(seg_meta)
 
         pt_xyz, pt_meta, pt_lab, pt_sub, wells = [], [], [], [], []
@@ -430,7 +436,7 @@ class CanvasView(tk.Frame):
         if not lq and self.show_wells and self._area_xyz:
             self._draw_areas()
 
-        # ① 管线
+        # ① 管线：3D 画成有壁厚的管体（管径→像素宽度），2D/拖拽期仍画细线
         proj = self._proj(self._seg_xyz)
         lw = max(1, min(6, int(s * 0.3)))
         if lq:
@@ -446,12 +452,17 @@ class CanvasView(tk.Frame):
                 continue
             if (y1 < -60 and y2 < -60) or (y1 > h + 60 and y2 > h + 60):
                 continue
-            segs.append((x1, y1, x2, y2, col, lw, (d1 + d2) * 0.5, gid))
+            dia = self._seg_dia[i] if i < len(self._seg_dia) else 0.0
+            segs.append((x1, y1, x2, y2, col, lw, (d1 + d2) * 0.5, gid, dia))
+        tubes = self.mode == "3d" and self.show_tube and not lq
         if self.mode == "3d" and not lq:
             segs.sort(key=lambda t: -t[6])
-        for x1, y1, x2, y2, col, wid, _d, _g in segs:
-            cv.create_line(x1, y1, x2, y2, fill=col, width=wid,
-                           capstyle="round" if not lq else "butt")
+        if tubes:
+            self._draw_tubes(segs, fs)
+        else:
+            for x1, y1, x2, y2, col, wid, _d, _g, _dia in segs:
+                cv.create_line(x1, y1, x2, y2, fill=col, width=wid,
+                               capstyle="round" if not lq else "butt")
 
         # ② 管径标注（沿管线中点）
         if self.show_dia and not lq:
@@ -533,6 +544,47 @@ class CanvasView(tk.Frame):
             k += cnt
             if len(ring) >= 6:
                 cv.create_polygon(*ring, fill=WELL_FILL, outline=WELL_EDGE, width=1)
+
+    def _tube_hw(self, dia, L_px):
+        """管体屏幕半宽（像素）：按真实管径换算，再夹到可读范围。
+
+        真实比例下 DN800 在整条管线视角里不足 1 像素，直接按真值画等于没画，
+        故用「竖向夸张 × 0.55」放大，并设下限 2px；放大到很细的局部时上限 10px，
+        避免整屏糊成一条宽色带。
+        """
+        d = dia if dia and dia > 0.02 else 0.3
+        px = d * 0.5 * self.scale * min(self.exag, 12.0) * 0.55
+        return max(2.0, min(10.0, px))
+
+    def _draw_tubes(self, segs, fs):
+        """把管段画成圆管：浅色管身 + 两条母线 + 上侧高光。
+
+        Canvas 没有 3D 引擎，用「按屏幕法向偏移」模拟圆柱侧面：
+        管身用粗圆头线（接缝自然闭合），母线勾轮廓，高光偏在一侧，
+        看上去就是一根根管子而不是压扁的折线。
+        """
+        cv = self.canvas
+        for x1, y1, x2, y2, col, _lw, _d, _g, dia in segs:
+            dx, dy = x2 - x1, y2 - y1
+            L = math.hypot(dx, dy)
+            hw = self._tube_hw(dia, L)
+            if L < 0.8:
+                cv.create_oval(x1 - hw, y1 - hw, x1 + hw, y1 + hw,
+                               fill=_mix(col, "#ffffff", 0.62), outline=_mix(col, "#000000", 0.88))
+                continue
+            nx, ny = -dy / L, dx / L
+            cv.create_line(x1, y1, x2, y2, width=max(2, int(round(hw * 2))),
+                           fill=_mix(col, "#ffffff", 0.62), capstyle="round")
+            edge = _mix(col, "#000000", 0.86)
+            for sgn in (1, -1):
+                cv.create_line(x1 + nx * hw * sgn, y1 + ny * hw * sgn,
+                               x2 + nx * hw * sgn, y2 + ny * hw * sgn,
+                               fill=edge, width=1)
+            if hw >= 2.4:
+                cv.create_line(x1 - nx * hw * 0.38, y1 - ny * hw * 0.38,
+                               x2 - nx * hw * 0.38, y2 - ny * hw * 0.38,
+                               fill=_mix(col, "#ffffff", 0.28),
+                               width=max(1, int(hw * 0.45)))
 
     def _draw_dia_labels(self, fs):
         """每段管线在起点处标一次管径（同原工具「管径」显示项）。"""
@@ -929,6 +981,21 @@ class _Slots:
                     return False
         self.cells.add((cx, cy))
         return True
+
+
+def _mix(col, other, k):
+    """颜色混合：col 占 (1-k)、other 占 k。k=0.6 即向白色提亮 60%。"""
+    try:
+        a = col.lstrip("#")
+        b = other.lstrip("#")
+        out = []
+        for i in (0, 2, 4):
+            ca = int(a[i:i + 2], 16)
+            cb = int(b[i:i + 2], 16)
+            out.append(int(round(ca * (1 - k) + cb * k)))
+        return "#%02x%02x%02x" % tuple(out)
+    except (ValueError, IndexError):
+        return col
 
 
 def _seg_dist(p, a, b):

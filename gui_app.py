@@ -118,7 +118,7 @@ class App:
                                    command=self.open_out)
         self.btn_html.pack(side="left")
         self.btn_dxf = ttk.Button(bar, text="问题图层DXF", width=12, state="disabled",
-                                  command=self.export_dxf)
+                                  command=self.export_problem_dxf)
         self.btn_dxf.pack(side="left", padx=(8, 0))
         ttk.Label(bar, text="字高", font=FONT_S).pack(side="left", padx=(4, 1))
         self.var_dxfh = tk.StringVar(value="1.2")
@@ -276,10 +276,11 @@ class App:
         self.var_pts = tk.BooleanVar(value=True)
         self.var_wells = tk.BooleanVar(value=True)
         self.var_grid = tk.BooleanVar(value=True)
+        self.var_tube = tk.BooleanVar(value=True)
         for txt, v in (("点号", self.var_name), ("管径", self.var_dia),
                        ("井底标高", self.var_bottom), ("地面高程", self.var_ground),
                        ("管线点", self.var_pts), ("井室", self.var_wells),
-                       ("地面网格", self.var_grid)):
+                       ("地面网格", self.var_grid), ("管体", self.var_tube)):
             ttk.Checkbutton(bar2, text=txt, variable=v,
                             command=self.apply_view_opts).pack(side="left", padx=4)
         ttk.Label(bar2, text="（实测点 ●  连接既有井 ○）",
@@ -467,12 +468,18 @@ class App:
         nb.add(fr, text=" 导出 ")
         for txt, cmd in (("导出 DXF（含风险点）", self.export_dxf),
                          ("导出 SHP（同入库结构）", self.export_shp),
+                         ("导出 MDB 数据库", self.export_mdb),
+                         ("导出 窨井调查记录表", self.export_wellrec),
                          ("撞管检测报告 (HTML)", lambda: self.export_html("clash")),
                          ("统计报表 (HTML)", lambda: self.export_html("stats")),
                          ("长度汇总表 (HTML)", lambda: self.export_html("summary"))):
             ttk.Button(fr, text=txt, command=cmd).pack(fill="x", padx=6, pady=3)
         ttk.Separator(fr).pack(fill="x", padx=6, pady=6)
-        ttk.Label(fr, text="DXF 文字样式为国标字体\n（gbenor.shx + 长仿宋），\n"
+        ttk.Label(fr, text="MDB 按上海入库标准表结构导出\n"
+                           "（XYSP/XYSL、XWSP/XWSL、测量表、项目信息表）；\n"
+                           "窨井调查记录表按甲方模板分雨水/污水两表，\n"
+                           "一井一方向一行，坐标口径与模板一致。\n"
+                           "DXF 文字样式为国标字体\n（gbenor.shx + 长仿宋），\n"
                            "中文 CAD 打开不乱码；\n风险点位于「风险点标记」图层。",
                   style="Hint.TLabel", justify="left").pack(anchor="w", padx=6)
 
@@ -1135,6 +1142,7 @@ class App:
         v.show_points = bool(self.var_pts.get())
         v.show_wells = bool(self.var_wells.get())
         v.show_grid = bool(self.var_grid.get())
+        v.show_tube = bool(self.var_tube.get())
         v.refresh_labels()
 
     def set_view(self, yaw_deg, pitch_deg):
@@ -1517,6 +1525,64 @@ class App:
         self.var_status.set(f"SHP 已导出：{d}")
         self.log(f"SHP 已导出：{d}", "ok")
 
+    def _project_meta(self):
+        """当前项目的名称/编号/目录/比例尺（导出 MDB、窨井表共用）。"""
+        ctx = self.cur[0] if self.cur else {}
+        rep = (ctx or {}).get("rep") or {}
+        return {"name": rep.get("project_name") or (ctx or {}).get("name") or "",
+                "code": rep.get("project_no") or "",
+                "path": (ctx or {}).get("dir") or "",
+                "leader": rep.get("leader") or "",
+                "scale": rep.get("scale") or ""}
+
+    def export_mdb(self):
+        """导出 Access 数据库（上海入库标准表结构）。"""
+        if not getattr(self, "_shp", None):
+            messagebox.showinfo("提示", "请先选中一个含 SHP 数据的项目")
+            return
+        meta = self._project_meta()
+        p = self._ask_save((meta["name"] or "管线成果") + ".mdb",
+                           [("Access 数据库", "*.mdb")])
+        if not p:
+            return
+        try:
+            from engine import mdbexp
+            c = mdbexp.export_mdb(self._shp["lines"], self._shp["points"],
+                                  self._shp.get("areas") or [], p,
+                                  project=meta, log=lambda m: self.log(str(m)))
+        except Exception:  # noqa: BLE001
+            messagebox.showerror("导出失败",
+                                 "导出 MDB 失败（多为本机未安装 Access 数据库引擎 / "
+                                 "ODBC 驱动）。\n\n" + traceback.format_exc()[-700:])
+            return
+        self.var_status.set(f"MDB 已导出：{p}")
+        self.log(f"MDB 已导出：{p}（点 {c['点']} / 线 {c['线']}）", "ok")
+        messagebox.showinfo("已导出",
+                            f"Access 数据库已生成：\n{p}\n\n"
+                            f"雨水 点 {c['雨水点']} / 线 {c['雨水线']}；"
+                            f"污水 点 {c['污水点']} / 线 {c['污水线']}")
+
+    def export_wellrec(self):
+        """导出窨井调查记录表（雨水/污水两个工作表）。"""
+        if not getattr(self, "_shp", None):
+            messagebox.showinfo("提示", "请先选中一个含 SHP 数据的项目")
+            return
+        p = self._ask_save("窨井调查记录表.xlsx", [("Excel 工作簿", "*.xlsx")])
+        if not p:
+            return
+        try:
+            from engine import wellrec
+            c = wellrec.export(self._shp["lines"], self._shp["points"], p,
+                               log=lambda m: self.log(str(m)))
+        except Exception:  # noqa: BLE001
+            messagebox.showerror("导出失败", traceback.format_exc()[-800:])
+            return
+        self.var_status.set(f"窨井调查记录表已导出：{p}")
+        self.log(f"窨井调查记录表已导出：{p}（{c}）", "ok")
+        messagebox.showinfo("已导出",
+                            f"{p}\n\n" + "；".join(f"{k} {v} 行" for k, v in c.items())
+                            + "\n（一井一方向一行，坐标口径同甲方模板）")
+
     def export_html(self, kind):
         s = getattr(self, "_shp", None)
         if not s:
@@ -1565,8 +1631,13 @@ class App:
                                f"已生成 {len(paths)} 个 Word 文件：\n{self.out_dir}\n\n是否立即打开？"):
             self._open(paths[-1])
 
-    def export_dxf(self):
-        """把五类空间问题按图层导出 DXF（字高可在工具栏设置）。"""
+    def export_problem_dxf(self):
+        """把五类空间问题按图层导出 DXF（字高可在工具栏设置）。
+
+        注意：本方法原名 export_dxf，与「导出当前项目 DXF（含风险点）」同名，
+        后定义会覆盖前者——工具栏与导出页按钮都落到这里，导致点「导出 DXF」
+        实际走批量问题图层。v3.11 拆成两个名字，各归其位。
+        """
         if not self.results:
             return
         try:

@@ -302,6 +302,38 @@ def run(root, out_dir=None, ocr_opt=None):
             except Exception as e:  # noqa: BLE001
                 log(f"  [DXF 导出失败] {os.path.basename(ctx['dir'])}: {e}")
 
+    # MDB / 窨井调查记录表（v3.11）
+    if (ocr_opt or {}).get("mdb") or (ocr_opt or {}).get("wells"):
+        try:
+            from . import mdbexp as mdbmod, wellrec as wellmod
+        except ImportError:  # 直接运行 cli.py
+            from engine import mdbexp as mdbmod  # type: ignore
+            from engine import wellrec as wellmod  # type: ignore
+        for ctx, _findings in results:
+            shp = ctx.get("shp") or {}
+            if not shp.get("points"):
+                continue
+            rep = ctx.get("rep") or {}
+            pname = rep.get("project_name") or ctx["name"]
+            safe = "".join(c for c in pname if c not in '\\/:*?"<>|').strip() or "管线成果"
+            meta = {"name": pname, "code": rep.get("project_no") or "",
+                    "path": ctx["dir"]}
+            if (ocr_opt or {}).get("mdb"):
+                try:
+                    p = os.path.join(ctx["dir"], safe + ".mdb")
+                    mdbmod.export_mdb(shp["lines"], shp["points"],
+                                      shp.get("areas") or [], p, project=meta, log=log)
+                    files_out.append(p)
+                except Exception as e:  # noqa: BLE001
+                    log(f"  [MDB 导出失败] {os.path.basename(ctx['dir'])}: {e}")
+            if (ocr_opt or {}).get("wells"):
+                try:
+                    p = os.path.join(ctx["dir"], "窨井调查记录表.xlsx")
+                    wellmod.export(shp["lines"], shp["points"], p, log=log)
+                    files_out.append(p)
+                except Exception as e:  # noqa: BLE001
+                    log(f"  [窨井表导出失败] {os.path.basename(ctx['dir'])}: {e}")
+
     # Word 版（失败不影响 HTML 结果）
     if (ocr_opt or {}).get("word", True):
         try:
@@ -327,6 +359,10 @@ def main():
     ap.add_argument("--cert-pages", type=int, default=6, help="证书最多识别页数")
     ap.add_argument("--check-pages", type=int, default=3, help="检查记录最多识别页数")
     ap.add_argument("--no-dxf", action="store_true", help="不导出问题图层 DXF")
+    ap.add_argument("--export-mdb", action="store_true",
+                    help="每个项目导出 Access 数据库（上海入库标准表结构）")
+    ap.add_argument("--export-wells", action="store_true",
+                    help="每个项目导出窨井调查记录表（雨水/污水两表）")
     ap.add_argument("--dxf-texth", type=float, default=1.2,
                     help="DXF 注记字高（图面单位米，默认 1.2）")
     ap.add_argument("--check-sep", default="-", help="检查点后缀分隔符（默认 -，如 -J）")
@@ -373,6 +409,7 @@ def main():
     opt = {"enabled": not a.no_ocr, "dpi": a.dpi, "cert_pages": a.cert_pages,
            "check_pages": a.check_pages, "verbose": a.verbose,
            "dxf": not a.no_dxf, "dxf_texth": a.dxf_texth,
+           "mdb": a.export_mdb, "wells": a.export_wells,
            "gnss_check_sep": a.check_sep, "gnss_check_mark": a.check_mark,
            "gnss_rtk_limit_cm": a.rtk_limit_cm, "gnss_rtk_max_span": a.rtk_span,
            "gnss_ctrl_delim": a.ctrl_delim, "gnss_ctrl_plane_mm": a.ctrl_plane_mm,
