@@ -648,6 +648,8 @@ def export_measured(data, survey, path, kind, options=None, log=print):
     total_plan = 0
     plan_skip = 0
     plan_lead = 0
+    plan_dtext = 0
+    plan_dskip = 0
     for ch, (ybase, zlo, zhi, plan_y) in zip(chains, rows):
         nodes = ch["nodes"]
         total_nodes += len(nodes)
@@ -854,6 +856,8 @@ def export_measured(data, survey, path, kind, options=None, log=print):
             total_plan += st["wells"]
             plan_skip += st["skip"]
             plan_lead += st["lead"]
+            plan_dtext += st["dtext"]
+            plan_dskip += st["dskip"]
             # 带宽左侧竖排小字，标明这一条是平面（带身 + 标注条整体居中标）
             doc.text(L("标注"), x_lo - plan_pt * 1.4,
                      band_lo - plan_strip * 0.62, plan_pt * 0.8, "平面图", rot=90)
@@ -866,12 +870,16 @@ def export_measured(data, survey, path, kind, options=None, log=print):
                   f"字高 {plan_pt:.2f}、共 {total_plan} 井标注"
                   + (f"（{plan_lead} 口井密让位加引线）" if plan_lead else "")
                   + (f"（{plan_skip} 口井过密未标）" if plan_skip else ""))
+        if plan_dtext or plan_dskip:
+            _log(log, f"    设计平面：带内文字 {plan_dtext} 条（灰 8 号，随图层可关）"
+                      + (f"，{plan_dskip} 条与已有注记重叠未标" if plan_dskip else ""))
     return {"kind": kind, "chains": len(chains), "nodes": total_nodes,
             "path": path, "dn": dn, "vexag": vexag,
             "scale": f"1:{int(h_den)} / 1:{int(v_den)}",
             "unit_h": hs, "unit_v": vs,
             "plan": want_plan, "plan_wells": total_plan, "plan_width": plan_w,
-            "plan_skip": plan_skip, "plan_lead": plan_lead}
+            "plan_skip": plan_skip, "plan_lead": plan_lead,
+            "plan_dtext": plan_dtext, "plan_dskip": plan_dskip}
 
 
 def _write_or_rename(doc, path, log=print):
@@ -907,10 +915,8 @@ def export_all(data, survey, rain_path, sew_path, options=None, log=print):
         o = dict(opt)
         if design_all:
             # 图层名带「雨」「污」的按类别过滤，道路/建筑等中性图层两类都叠
-            o["_plan_design"] = [
-                (lay, pts) for lay, pts in design_all
-                if not planview._kind_of_layer(lay)
-                or planview._kind_of_layer(lay) == kind]
+            # （文字也一并过滤，v3.17：原来只过滤几何，文字会被整批评丢掉）
+            o["_plan_design"] = planview.only_kind(design_all, kind)
             o["_plan_road"] = planview.center_curves(
                 design_all, opt.get("plan_center_layer"))
         out[kind] = export_measured(data, survey, path, kind, o, log)

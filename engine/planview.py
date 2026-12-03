@@ -23,12 +23,13 @@
     平面-{雨水|污水}-管线点    该类别全部管线点（淡色小点，可单独关）
     平面-{雨水|污水}-标注      井号 / 管径 / 管底标高 / 管位
     平面-{雨水|污水}-边框      带宽边框 + 指北针 + 起终点
-    平面-{雨水|污水}-设计-{原图层}  设计平面 DXF 叠底（灰 8 号，按原图层分开）
+    平面-{雨水|污水}-设计-{原图层}  设计平面 DXF 叠底（图元 + 文字，灰 8 号，按原图层分开）
 
 只画同类：雨水纵断面只有雨水平面，另一类管线即使同图也不画。
 返回统计供界面/日志显示。
 """
 import math
+import re
 
 from . import profile_dxf
 
@@ -89,6 +90,52 @@ class Axis:
                 best = (d, s0 + uc, -dx * uy + dy * ux)   # 左法向 = (-uy, ux)
         return (best[1], best[2])
 
+    def inside(self, x, y, tol=2.0):
+        """点是否落在里程基线范围内（端点外 extrapolate 的不算）。
+
+        project() 会把端点外的点按端点里程夹紧，设计图里远在图框另一侧的
+        注记就会被「压」到带的首尾，看着像凭空多出一条标注。
+        """
+        if not self.segs:
+            return False
+        best = None
+        for (x0, y0, ux, uy, s0, L) in self.segs:
+            dx, dy = x - x0, y - y0
+            u = dx * ux + dy * uy
+            uc = 0.0 if u < 0.0 else (L if u > L else u)
+            d = math.hypot(dx - ux * uc, dy - uy * uc)
+            if best is None or d < best[0] - 1e-9:
+                best = (d, u, L)
+        return -tol <= best[1] <= best[2] + tol
+
+    def local_rot(self, x, y, deg):
+        """世界旋转角（度，逆时针）→ 展开图里的旋转角。
+
+        原图**水平**的注记在带里仍水平、**竖排**的仍竖排——带状图要能读，
+        不能因为某段管线是斜的就让整排路名斜着（那样谁也认不出来）。
+        只有原本就斜着写（沿地物方向排）的，才按该段方向回正，
+        保持它和管线的相对关系。
+        """
+        a0 = abs(float(deg or 0.0)) % 180.0
+        if a0 < 8.0 or a0 > 172.0:
+            return 0.0
+        if 82.0 <= a0 <= 98.0:
+            return 90.0
+        if not self.segs:
+            return deg
+        best = None
+        for (x0, y0, ux, uy, s0, L) in self.segs:
+            dx, dy = x - x0, y - y0
+            u = dx * ux + dy * uy
+            uc = 0.0 if u < 0.0 else (L if u > L else u)
+            d = math.hypot(dx - ux * uc, dy - uy * uc)
+            if best is None or d < best[0] - 1e-9:
+                best = (d, ux, uy)
+        ux, uy = best[1], best[2]
+        a = math.radians(deg)
+        ca, sa = math.cos(a), math.sin(a)
+        return math.degrees(math.atan2(-ca * uy + sa * ux, ca * ux + sa * uy))
+
     def bends(self):
         """内部节点的转折 → [(里程, 角度°, '左'|'右')]。"""
         out = []
@@ -146,6 +193,176 @@ def _circle_pts(cx, cy, r, n=16):
              cy + r * math.sin(2 * math.pi * i / n)) for i in range(n + 1)]
 
 
+def _f(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+# MTEXT 的内联格式码：\fSimSun|b0|i0|c134|p2;  \H2.5x;  \C1;  \Q15;  \A1;  \T1.1;
+_RE_MT = re.compile(r"\\[ACFfHhLlOoQqTtWw][^;]*;")
+
+
+def _plain(s):
+    """MTEXT / TEXT 内容 → 可写的纯文本（CAD 里换个字体就不认格式码了）。"""
+    s = str(s or "")
+    s = _RE_MT.sub("", s)                 # 字体/字高/颜色/对齐等控制码
+    s = s.replace("\\P", " ").replace("\\~", " ")
+    s = s.replace("\\{", "{").replace("\\}", "}")
+    s = re.sub(r"[{}]", "", s)
+    s = s.replace("\\\\", "\\")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _read_one(pairs, i):
+    """从 (0, TYPE) 起解析一个实体 → (dict, 下一个 0 组码的位置)。"""
+    n = len(pairs)
+    d = {"type": pairs[i][1], "layer": "0"}
+    i += 1
+    while i < n and pairs[i][0] != 0:
+        c, v = pairs[i]
+        if c == 8:
+            d["layer"] = v
+        elif c in (10, 11):
+            if d["type"] in ("LWPOLYLINE", "POLYLINE") and c == 10:
+                d.setdefault("_xs", []).append(_f(v))
+            d["x" + str(c - 10)] = _f(v)
+        elif c in (20, 21):
+            if d["type"] in ("LWPOLYLINE", "POLYLINE") and c == 20:
+                d.setdefault("_ys", []).append(_f(v))
+            d["y" + str(c - 20)] = _f(v)
+        elif c in (30, 31):
+            d["z" + str(c - 30)] = _f(v)
+        elif c == 40:
+            d["h"] = _f(v)
+        elif c == 41:
+            d["sx"] = _f(v)
+        elif c == 42:
+            d["sy"] = _f(v)
+        elif c == 43:
+            d["sz"] = _f(v)
+        elif c in (50, 51):
+            d["rot" + ("" if c == 50 else "2")] = _f(v)
+        elif c in (1, 3):
+            d["text"] = d.get("text", "") + v
+        elif c == 2:
+            d["name"] = v
+        elif c == 72:
+            d["ha"] = v
+        elif c == 73:
+            d["va"] = v
+        i += 1
+    return d, i
+
+
+def _read_blocks(path):
+    """读 BLOCKS 段 → {块名: (基点, [实体])}。
+
+    设计平面图（尤其整套标注、图例、井号）往往做成块参照，只读 ENTITIES
+    的话带里只剩几何、文字一个字都没有（v3.17 修的就是这个）。
+    """
+    pairs = profile_dxf._read_pairs(path)
+    n = len(pairs)
+    out, cur, base, i = {}, None, (0.0, 0.0), 0
+    in_blk = False
+    while i < n:
+        c, v = pairs[i]
+        if c == 0 and v == "SECTION" and i + 1 < n and pairs[i + 1] == (2, "BLOCKS"):
+            in_blk, i = True, i + 2
+            continue
+        if c == 0 and v in ("ENDSEC", "EOF"):
+            in_blk, cur = False, None
+            i += 1
+            continue
+        if not in_blk:
+            i += 1
+            continue
+        if c == 0 and v == "BLOCK":
+            name, base, i = "", (0.0, 0.0), i + 1
+            while i < n and pairs[i][0] != 0:
+                if pairs[i][0] == 2:
+                    name = pairs[i][1].strip()
+                elif pairs[i][0] == 10:
+                    base = (_f(pairs[i][1]), base[1])
+                elif pairs[i][0] == 20:
+                    base = (base[0], _f(pairs[i][1]))
+                i += 1
+            cur = out.setdefault(name, [base, []])[1]
+            out[name][0] = base
+            continue
+        if c == 0 and v == "ENDBLK":
+            cur = None
+            i += 1
+            continue
+        if c == 0 and cur is not None:
+            d, i = _read_one(pairs, i)
+            if d["type"] not in ("BLOCK", "ENDBLK", "SEQEND", "VERTEX"):
+                cur.append(d)
+            continue
+        i += 1
+    return {k: (v[0], v[1]) for k, v in out.items()}
+
+
+_MAX_EXPAND = 40000          # 块展开上限，防止整张设计图把带撑爆
+_MAX_DEPTH = 3
+
+
+def _expand(ents, blocks, depth=0, budget=None):
+    """把 INSERT 换成分解后的图元（平移 + 比例 + 旋转，可嵌套）。
+
+    ATTRIB 是块插入后带实际值的属性文字，按原坐标直接留着即可。
+    """
+    if budget is None:
+        budget = [_MAX_EXPAND]
+    out = []
+    for e in ents:
+        budget[0] -= 1
+        if budget[0] < 0:
+            break
+        t = e.get("type")
+        if t != "INSERT" or depth >= _MAX_DEPTH:
+            out.append(e)
+            continue
+        name = (e.get("name") or "").strip()
+        blk = blocks.get(name)
+        if not blk or not blk[1]:
+            continue
+        base, sub = blk
+        ix = e.get("x0") or 0.0
+        iy = e.get("y0") or 0.0
+        sx = e.get("sx") if e.get("sx") else 1.0
+        sy = e.get("sy") if e.get("sy") else 1.0
+        rot = math.radians(e.get("rot") or 0.0)
+        ca, sa = math.cos(rot), math.sin(rot)
+        lay0 = e.get("layer") or "0"
+
+        def mv(x, y):
+            dx, dy = (x - base[0]) * sx, (y - base[1]) * sy
+            return (ix + dx * ca - dy * sa, iy + dx * sa + dy * ca)
+
+        for s in _expand(sub, blocks, depth + 1, budget):
+            q = dict(s)
+            # 图层：0 层随插入层走（CAD 规矩），否则保留块内图层
+            q["layer"] = lay0 if (s.get("layer") or "0") == "0" else s["layer"]
+            if q.get("x0") is not None:
+                q["x0"], q["y0"] = mv(q["x0"], q.get("y0") or 0.0)
+            if q.get("x1") is not None:
+                q["x1"], q["y1"] = mv(q["x1"], q.get("y1") or 0.0)
+            if q.get("_xs"):
+                pts = [mv(x, y) for x, y in zip(q["_xs"], q.get("_ys") or [])]
+                q["_xs"] = [p[0] for p in pts]
+                q["_ys"] = [p[1] for p in pts]
+            if q.get("h") is not None and q["type"] in (
+                    "CIRCLE", "ARC", "TEXT", "MTEXT", "ATTRIB"):
+                # 40 组码：圆/弧是半径，文字是字高，都随块比例走
+                q["h"] = q["h"] * max(abs(sx), abs(sy))
+            if q.get("rot") is not None:
+                q["rot"] = (q["rot"] or 0.0) + math.degrees(rot)
+            out.append(q)
+    return out
+
+
 def _entity_pts(e):
     """DXF 实体 → 折线点列（只取能在平面上画的）。"""
     t = e.get("type")
@@ -168,8 +385,67 @@ def _entity_pts(e):
     return []
 
 
+_RE_YS = re.compile(r"(^|[^A-Za-z])YS\s*\d")
+_RE_WS = re.compile(r"(^|[^A-Za-z])WS\s*\d")
+
+
+def _kind_of_text(s):
+    """文字内容里的类别线索：YS/WS 井号前缀、雨水/污水字样。"""
+    s = str(s or "")
+    if "雨水" in s:
+        return "雨水"
+    if "污水" in s:
+        return "污水"
+    hy, hw = bool(_RE_YS.search(s)), bool(_RE_WS.search(s))
+    if hy and not hw:
+        return "雨水"
+    if hw and not hy:
+        return "污水"
+    return None
+
+
+def _design_layer(pref, lay):
+    """设计叠底图层名：平面-雨水-设计-<原图层>。
+
+    原图层名本身以「设计」开头时不再重复（否则会出「设计-设计-井」）。
+    """
+    lay = (lay or "0").strip() or "0"
+    if lay.startswith("设计"):
+        return (pref + lay)[:31]
+    return (pref + "设计-" + lay)[:31]
+
+
+class Design(list):
+    """设计平面图元：list of (原图层名, 折线点列)，另带 .texts。
+
+    继承 list 是为了让既有 `for lay, pts in design` 一处都不用改；
+    texts 每项 = (图层名, x, y, 字高m, 文字, 旋转角°)。
+    """
+
+    def __init__(self, curves=(), texts=()):
+        super().__init__(curves)
+        self.texts = list(texts)
+
+
+def _entity_text(e):
+    """TEXT / MTEXT / ATTRIB → (x, y, 字高, 文字, 旋转)。非文字返回 None。"""
+    if e.get("type") not in ("TEXT", "MTEXT", "ATTRIB"):
+        return None
+    s = _plain(e.get("text"))
+    if not s:
+        return None
+    # 对齐文字（72/73 非 0）的真正基点在 11/21 上
+    x, y = e.get("x0"), e.get("y0")
+    if (e.get("ha") not in (None, "0") or e.get("va") not in (None, "0")) \
+            and e.get("x1") is not None:
+        x, y = e.get("x1"), e.get("y1")
+    if x is None:
+        return None
+    return (x, y or 0.0, e.get("h"), s, e.get("rot") or 0.0)
+
+
 def read_design(path, kind=None, log=print):
-    """读设计平面 DXF → [(原图层名, 折线点列)]。
+    """读设计平面 DXF → Design（图元折线 + 文字）。
 
     kind 给定时，图层名带「雨」「污」的按类别过滤（另一类不画），
     道路、建筑、地形等中性图层两类平面都叠。
@@ -179,19 +455,42 @@ def read_design(path, kind=None, log=print):
         profile_dxf._attach_poly_points(path, ents)
     except Exception:  # noqa: BLE001
         pass
-    out, n_skip = [], 0
+    try:
+        blocks = _read_blocks(path)
+    except Exception:  # noqa: BLE001
+        blocks = {}
+    if blocks:
+        ents = _expand(ents, blocks)
+
+    out, texts, n_skip, n_txt = [], [], 0, 0
     for e in ents:
         lay = (e.get("layer") or "0").strip()
         k = _kind_of_layer(lay)
         if kind and k and k != kind:
             n_skip += 1
             continue
+        tx = _entity_text(e)
+        if tx:
+            texts.append((lay,) + tx)
+            n_txt += 1
+            continue
         pts = _entity_pts(e)
         if len(pts) >= 2:
             out.append((lay, pts))
-    _log(log, f"  设计平面叠底：{len(out)} 条图元"
+    _log(log, f"  设计平面叠底：{len(out)} 条图元 + {n_txt} 条文字"
+              + (f"（{len(blocks)} 个块已展开）" if blocks else "")
               + (f"（跳过另一类管线 {n_skip} 条）" if n_skip else ""))
-    return out
+    return Design(out, texts)
+
+
+def only_kind(design, kind):
+    """按类别过滤设计平面（另一类管线不画，中性图层都叠），文字一并过滤。"""
+    def keep(lay):
+        k = _kind_of_layer(lay)
+        return (not k) or k == kind
+    return Design([(lay, pts) for lay, pts in (design or []) if keep(lay)],
+                  [t for t in (getattr(design, "texts", None) or []) if keep(t[0])])
+
 
 
 def center_curves(design, want=None):
@@ -331,7 +630,7 @@ def draw(doc, kind, axis, nodes, survey, y_mid, hs, half_w, text_h,
     h_name = pt * 1.0
     h_sm = pt * 0.72
     stat = {"pipes": 0, "wells": 0, "design": 0, "pts": 0,
-            "bends": 0, "skip": 0, "lead": 0}
+            "bends": 0, "skip": 0, "lead": 0, "dtext": 0, "dskip": 0, "dother": 0}
 
     def seg(layer, s0, t0, s1, t1):
         """(里程, 垂距) → 图上线段，越界即裁。"""
@@ -344,12 +643,97 @@ def draw(doc, kind, axis, nodes, survey, y_mid, hs, half_w, text_h,
 
     # ① 设计平面叠底（最底层，灰 8 号，按原图层分开，便于逐个开关）
     for lay, pts in (design or []):
-        nm = (pref + "设计-" + (lay or "0"))[:31]
+        nm = _design_layer(pref, lay)
         doc.add_layer(nm, 8)
         q = [axis.project(px, py) for px, py in pts]
         for (s0, t0), (s1, t1) in zip(q, q[1:]):
             if seg(nm, s0, t0, s1, t1):
                 stat["design"] += 1
+
+    # ①b 设计图的文字注记（原来只搬几何、文字全丢，带里一个字都没有）
+    # 中性图层上的注记靠「离哪类管线近」判归属：雨水注记不该跑到污水带上
+    same_seg, other_seg = [], []
+    for ln in (survey.get("lines") or []):
+        g = [p for p in (ln.get("geom") or [ln.get("a"), ln.get("b")]) if p]
+        if len(g) > 40:
+            g = g[::2] + [g[-1]]              # 抽样算距，段结构不变
+        segs = list(zip(g, g[1:]))
+        if ln.get("kind") and ln.get("kind") != kind:
+            other_seg.extend(segs)
+        else:
+            same_seg.extend(segs)
+
+    def _near2(x, y, segs):
+        best = 1e18
+        for (ax, ay), (bx, by) in segs:
+            dx, dy = bx - ax, by - ay
+            L2 = dx * dx + dy * dy
+            u = 0.0 if L2 <= 1e-12 else ((x - ax) * dx + (y - ay) * dy) / L2
+            u = 0.0 if u < 0.0 else (1.0 if u > 1.0 else u)
+            d = (x - ax - dx * u) ** 2 + (y - ay - dy * u) ** 2
+            if d < best:
+                best = d
+        return math.sqrt(best) if best < 1e18 else 1e9
+
+    occ = []                                  # 已放设计文字的矩形，防叠字
+    labeled = []                              # 已判明类别的文字，给「管底…」续行继承
+    for (lay, tx, ty, th, s, rot) in (getattr(design, "texts", None) or ()):
+        s = _plain(s)
+        if not s:
+            continue
+        if not axis.inside(tx, ty, tol=2.0):      # 管线首尾之外的注记不画
+            continue
+        if _kind_of_layer(lay) is None:
+            k_txt = _kind_of_text(s)
+            if k_txt is None:                     # 「管底 1.2→1.3」这类续行看它前面的行
+                for (lx, ly, lk) in reversed(labeled):
+                    if abs(lx - tx) < 8.0 and abs(ly - ty) < 8.0:
+                        k_txt = lk
+                        break
+            if k_txt:
+                # 先记账：这一行属于另一类，它下面的「管底…」续行也要跟着走
+                labeled.append((tx, ty, k_txt))
+                if k_txt != kind:
+                    stat["dother"] += 1           # 内容写明是另一类 → 不属于本带
+                    continue
+            elif same_seg and other_seg:
+                d_o = _near2(tx, ty, other_seg)
+                if d_o < 15.0 and d_o + 2.0 < _near2(tx, ty, same_seg):
+                    stat["dother"] += 1           # 明显更贴另一类管线 → 不属于本带
+                    continue
+        s_l, t_l = axis.project(tx, ty)
+        if abs(t_l) > float(half_w) * 0.96:       # 带外不画（t 是米，别拿图单位比）
+            continue
+        xx = s_l * hs
+        if xx < x_lo or xx > x_hi - pt * 0.6:     # 图幅外不画
+            continue
+        hh = pt * 0.7 if not th else th * hs
+        hh = min(max(hh, pt * 0.42), pt * 1.55)   # 夹一下，免得设计字大得盖住全带
+        nm = _design_layer(pref, lay)
+        doc.add_layer(nm, 8)
+        # 设计图注记常常成串挤在一处，硬画会糊成一团：先原地，再上下让两层，
+        # 都撞就整条不画（宁可少一条字，也不要把带压成黑块）
+        w_tx = _tw(s, hh)
+        w_tx = min(w_tx, (x_hi - xx)) if w_tx > 0 else w_tx
+        base = y_mid + t_l * hs
+        placed = None
+        for dy in (0.0, 1.5, -1.5, 3.0, -3.0):
+            yy = base + dy * hh
+            if yy - hh * 0.25 < y0 + pt * 0.15 or yy + hh * 1.15 > y1 - pt * 0.15:
+                continue
+            box = (xx, yy - hh * 0.25, xx + w_tx, yy + hh * 1.15)
+            if any(box[0] < o[2] - 1e-9 and o[0] < box[2] - 1e-9
+                   and box[1] < o[3] - 1e-9 and o[1] < box[3] - 1e-9 for o in occ):
+                continue
+            placed = (yy, box)
+            break
+        if placed is None:
+            stat["dskip"] += 1
+            continue
+        occ.append(placed[1])
+        doc.text(nm, xx, placed[0], hh, s, rot=axis.local_rot(tx, ty, rot))
+        stat["dtext"] += 1
+
 
     # ② 实测管线（同类全部，含支管）
     for ln in survey.get("lines") or []:

@@ -27,6 +27,26 @@ def chk(name, cond, detail=""):
         print(f"  [FAIL] {name}" + (f" — {detail}" if detail else ""))
 
 
+def _txt_color(path, name):
+    """LAYER 表里某图层的 AutoCAD 颜色号。"""
+    s = open(path, "rb").read().decode("gbk", "ignore")
+    lines = [x.strip() for x in s.splitlines()]
+    pairs = list(zip(lines[0::2], lines[1::2]))
+    for i, (c, v) in enumerate(pairs):
+        if c == "0" and v == "LAYER":
+            nm, col = None, None
+            for c2, v2 in pairs[i + 1:i + 8]:
+                if c2 == "0":
+                    break
+                if c2 == "2":
+                    nm = v2
+                elif c2 == "62":
+                    col = int(v2)
+            if nm == name:
+                return col
+    return None
+
+
 def layers_of(path):
     """DXF → [(type, layer, {code: [值]})]，够用的极简解析。"""
     s = open(path, "rb").read().decode("gbk", "ignore")
@@ -131,6 +151,74 @@ chk("路中线贴着管线 → 照常用来算管位",
     planview.sane_road(road, NODES) is not None, "")
 cc = planview.center_curves(curves)
 chk("自动认「中心线」图层 → 道路中线 20 段", len(cc) == 20, f"{len(cc)} 段")
+
+print("== 4b. 设计平面图的文字（v3.16.1）==")
+# TEXT + 带格式码的 MTEXT + 块内 TEXT（INSERT）：三种都要搬到带里
+dsg2 = os.path.join(tmp, "设计平面_文字.dxf")
+_pairs = [
+    (0, "SECTION"), (2, "ENTITIES"),
+    (0, "TEXT"), (8, "设计-注记"), (10, "40.0"), (20, "6.0"),
+    (40, "2.0"), (1, "嘉唐公路"),
+    (0, "MTEXT"), (8, "设计-注记"), (10, "150.0"), (20, "-6.0"),
+    (40, "2.0"), (1, r"\fSimSun|b0|i0;雨水管 DN1000"),
+    (0, "INSERT"), (8, "设计-井"), (2, "井块"), (10, "30.0"), (20, "4.0"),
+    (0, "ENDSEC"),
+    (0, "SECTION"), (2, "BLOCKS"),
+    (0, "BLOCK"), (2, "井块"), (10, "0.0"), (20, "0.0"), (70, "0"),
+    (0, "TEXT"), (8, "0"), (10, "0.0"), (20, "0.0"), (40, "2.0"),
+    (1, "YS-块内井号"),
+    (0, "ENDBLK"),
+    (0, "ENDSEC"), (0, "EOF"),
+]
+with open(dsg2, "w", encoding="utf-8") as f:
+    f.write("\n".join(f"{c}\n{v}" for c, v in _pairs) + "\n")
+dv = planview.read_design(dsg2, None, log=lambda *_: None)
+_tx = [x[4] for x in dv.texts]
+chk("设计图文字读全：TEXT + MTEXT + 块内 TEXT", len(dv.texts) == 3, str(_tx))
+chk("MTEXT 的 \\f…; 格式码清掉了（否则 CAD 里满屏反斜杠）",
+    "雨水管 DN1000" in _tx and not any("\\f" in t for t in _tx), str(_tx))
+chk("块内文字按插入点平移（30,4）",
+    any(abs(x[1] - 30.0) < 1e-6 and abs(x[2] - 4.0) < 1e-6 for x in dv.texts), "")
+chk("only_kind 过滤时文字跟着走（污水层文字不进雨水平面）",
+    len(planview.only_kind(planview.Design(
+        [("W-污水", [(0.0, 0.0), (1.0, 0.0)])],
+        [("W-污水", 0, 0, 2.0, "污", 0.0),
+         ("W-雨水", 0, 0, 2.0, "雨", 0.0)]), "雨水").texts) == 1, "")
+_doc2 = dxfexp._Doc()
+_ax2 = planview.Axis([{"x": 0.0, "y": 0.0, "sta": 0.0},
+                      {"x": 100.0, "y": 0.0, "sta": 100.0}])
+_st2 = planview.draw(_doc2, "雨水", _ax2, [dict(NODES[0])],
+                     {"lines": [], "pts": {}}, 10.0, 0.5, 10.0, 1.0,
+                     -5.0, 60.0, design=dv, log=lambda *_: None)
+_p2 = os.path.join(tmp, "plan_文字.dxf")
+_doc2.write(_p2)
+_te = [e for e in planview.profile_dxf.read_entities(_p2) if e["type"] == "TEXT"]
+_tx2 = {e.get("text"): e for e in _te}
+chk("带内设计文字画出来了（嘉唐公路 / 块内井号）",
+    "嘉唐公路" in _tx2 and "YS-块内井号" in _tx2 and _st2["dtext"] == 2,
+    f"dtext={_st2['dtext']} {list(_tx2)}")
+chk("带外（里程 150 > 图幅 60）的设计文字没画", "雨水管 DN1000" not in _tx2, "")
+chk("设计文字按原图层单独成层，灰 8 号",
+    _tx2["嘉唐公路"]["layer"] == "平面-雨水-设计-注记"
+    and _txt_color(_p2, "平面-雨水-设计-注记") == 8, "")
+chk("设计文字字高随图比例缩放（2 m @1:1000 → 1.0 单位）",
+    abs((_tx2["嘉唐公路"].get("h") or 0) - 1.0) < 0.05, str(_tx2["嘉唐公路"].get("h")))
+
+# 中性图层上的注记：靠「离哪类管线近」判归属，不跑到另一类带上
+_ax3 = planview.Axis([{"x": 0.0, "y": 0.0, "sta": 0.0},
+                      {"x": 100.0, "y": 0.0, "sta": 100.0}])
+_sv3 = {"pts": {}, "lines": [
+    {"a": (0, 0), "b": (100, 0), "kind": "雨水", "geom": [(0, 0), (100, 0)]},
+    {"a": (0, 6), "b": (100, 6), "kind": "污水", "geom": [(0, 6), (100, 6)]}]}
+_ds3 = planview.Design([], [("注记", 50.0, 5.5, 2.0, "WS9→WS10 Φ600", 0.0)])
+_dw, _dr = dxfexp._Doc(), dxfexp._Doc()
+_stw = planview.draw(_dw, "污水", _ax3, [dict(NODES[0])], _sv3, 10.0, 0.5, 10.0, 1.0,
+                     -5.0, 60.0, design=_ds3, log=lambda *_: None)
+_str = planview.draw(_dr, "雨水", _ax3, [dict(NODES[0])], _sv3, 10.0, 0.5, 10.0, 1.0,
+                     -5.0, 60.0, design=_ds3, log=lambda *_: None)
+chk("中性层注记按「离哪类管线近」归到污水平面，不进雨水平面",
+    _stw["dtext"] == 1 and _str["dtext"] == 0,
+    f"污水 {_stw['dtext']} / 雨水 {_str['dtext']}")
 
 print("== 5. 平纵断面导出：平面带与纵断面上下对齐 ==")
 out = os.path.join(tmp, "雨水.dxf")
