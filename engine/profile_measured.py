@@ -603,14 +603,15 @@ def export_measured(data, survey, path, kind, options=None, log=print):
     plan_strip = planview.strip_h(plan_pt)     # 带下四行标注条高度
     plan_pad = plan_strip + plan_pt * 1.9      # 标注条 + 转折角小字，带下留白
     plan_gap = text_h * 6.0                    # 带宽上沿到纵断图底（放竖排桩号）
-    design = opt.get("_plan_design")           # 已读好的设计平面图元（按类别过滤后）
+    design = opt.get("_plan_design")           # 已读好的设计平面图元（原样全量）
     road = opt.get("_plan_road")               # 道路中心线折线（算「管位」用）
+    want_other = bool(opt.get("plan_other", False))   # 平面带是否叠其他类别管线
     if want_plan and design is None and str(opt.get("plan_design") or "").strip():
-        # 直接调 export_measured 时自己读一遍（走 run/export_all 时已预读并过滤好）
+        # 直接调 export_measured 时自己读一遍（走 run/export_all 时已预读）
         dp = str(opt.get("plan_design")).strip().strip('"')
         if os.path.isfile(dp):
             _log(log, f"  设计平面叠底：{os.path.basename(dp)}")
-            design = planview.read_design(dp, kind, log)
+            design = planview.read_design(dp, log=log)
             road = planview.center_curves(design, opt.get("plan_center_layer"))
         else:
             _log(log, f"  设计平面 DXF 不存在，跳过叠底：{dp}")
@@ -649,7 +650,9 @@ def export_measured(data, survey, path, kind, options=None, log=print):
     plan_skip = 0
     plan_lead = 0
     plan_dtext = 0
-    plan_dskip = 0
+    plan_dout = 0
+    plan_dover = 0
+    plan_opipes = 0
     for ch, (ybase, zlo, zhi, plan_y) in zip(chains, rows):
         nodes = ch["nodes"]
         total_nodes += len(nodes)
@@ -852,12 +855,15 @@ def export_measured(data, survey, path, kind, options=None, log=print):
         if want_plan:
             st = planview.draw(
                 doc, kind, axis, nodes, survey, plan_y, hs, plan_w / 2.0,
-                plan_pt, x_lo, x_hi, design=design, road=road, log=log)
+                plan_pt, x_lo, x_hi, design=design, road=road, log=log,
+                other=want_other)
             total_plan += st["wells"]
             plan_skip += st["skip"]
             plan_lead += st["lead"]
             plan_dtext += st["dtext"]
-            plan_dskip += st["dskip"]
+            plan_dout += st["dout"]
+            plan_dover += st["dover"]
+            plan_opipes += st["opipes"]
             # 带宽左侧竖排小字，标明这一条是平面（带身 + 标注条整体居中标）
             doc.text(L("标注"), x_lo - plan_pt * 1.4,
                      band_lo - plan_strip * 0.62, plan_pt * 0.8, "平面图", rot=90)
@@ -870,16 +876,21 @@ def export_measured(data, survey, path, kind, options=None, log=print):
                   f"字高 {plan_pt:.2f}、共 {total_plan} 井标注"
                   + (f"（{plan_lead} 口井密让位加引线）" if plan_lead else "")
                   + (f"（{plan_skip} 口井过密未标）" if plan_skip else ""))
-        if plan_dtext or plan_dskip:
+        if plan_opipes:
+            _log(log, f"    其他管线：{plan_opipes} 段（淡灰 9 号，"
+                      f"图层「平面-{kind}-其他-*」，可单独关掉）")
+        if plan_dtext or plan_dout:
             _log(log, f"    设计平面：带内文字 {plan_dtext} 条（灰 8 号，随图层可关）"
-                      + (f"，{plan_dskip} 条与已有注记重叠未标" if plan_dskip else ""))
+                      + (f"，{plan_dover} 条挤在一起已原位保留" if plan_dover else "")
+                      + (f"，{plan_dout} 条在带宽/里程外" if plan_dout else ""))
     return {"kind": kind, "chains": len(chains), "nodes": total_nodes,
             "path": path, "dn": dn, "vexag": vexag,
             "scale": f"1:{int(h_den)} / 1:{int(v_den)}",
             "unit_h": hs, "unit_v": vs,
             "plan": want_plan, "plan_wells": total_plan, "plan_width": plan_w,
             "plan_skip": plan_skip, "plan_lead": plan_lead,
-            "plan_dtext": plan_dtext, "plan_dskip": plan_dskip}
+            "plan_dtext": plan_dtext, "plan_dout": plan_dout,
+            "plan_dover": plan_dover, "plan_other": plan_opipes}
 
 
 def _write_or_rename(doc, path, log=print):
@@ -897,14 +908,14 @@ def _write_or_rename(doc, path, log=print):
 
 
 def export_all(data, survey, rain_path, sew_path, options=None, log=print):
-    """雨水/污水各出一份；有设计平面 DXF 时按类别预处理一次，两类共用。"""
+    """雨水/污水各出一份；设计平面 DXF 只读一次，两类共用同一份（全量）。"""
     opt = options or {}
     design_all = None
     dp = str(opt.get("plan_design") or "").strip().strip('"')
     if opt.get("plan", True) and dp:
         if os.path.isfile(dp):
             _log(log, f"设计平面叠底：{os.path.basename(dp)}")
-            design_all = planview.read_design(dp, None, log)
+            design_all = planview.read_design(dp, log=log)   # 不再按类别过滤
         else:
             _log(log, f"设计平面 DXF 不存在，跳过叠底：{dp}")
 
@@ -914,9 +925,10 @@ def export_all(data, survey, rain_path, sew_path, options=None, log=print):
             continue
         o = dict(opt)
         if design_all:
-            # 图层名带「雨」「污」的按类别过滤，道路/建筑等中性图层两类都叠
-            # （文字也一并过滤，v3.17：原来只过滤几何，文字会被整批评丢掉）
-            o["_plan_design"] = planview.only_kind(design_all, kind)
+            # v3.17：设计图「零取舍」——雨、污、燃气、给水、道路、建筑、图框文字
+            # 全部照搬，两类带里都叠（图层按原名分开，不要看的自己关层）。
+            # 以前按图层名带「雨」「污」过滤，用户做燃气/给水时会被整批评丢掉。
+            o["_plan_design"] = design_all
             o["_plan_road"] = planview.center_curves(
                 design_all, opt.get("plan_center_layer"))
         out[kind] = export_measured(data, survey, path, kind, o, log)

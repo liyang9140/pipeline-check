@@ -118,7 +118,7 @@ chk("中心线以东的偏移按东西标注",
     planview.pos_text(0, 5.0, [[(5.0, 5.0), (5.0, 100.0)]]) == "西5.0",
     str(planview.pos_text(0, 5.0, [[(5.0, 5.0), (5.0, 100.0)]])))
 
-print("== 4. 设计平面叠底（按类别过滤）==")
+print("== 4. 设计平面叠底（v3.17 零取舍：导入什么画什么）==")
 tmp = tempfile.mkdtemp(prefix="plan_")
 dsg = os.path.join(tmp, "设计平面.dxf")
 d = dxfexp._Doc()
@@ -137,12 +137,15 @@ for i in range(0, 200, 10):
         d.line("道路中心线", 95, i - 95, 95, i - 85)
 d.write(dsg)
 curves = planview.read_design(dsg, None, log=lambda *_: None)
-chk("读设计平面：3 个图层共 60 条", len(curves) == 60, f"{len(curves)} 条")
-rain_only = planview.read_design(dsg, "雨水", log=lambda *_: None)
+chk("读设计平面：默认不过滤，3 个图层共 60 条",
+    len(curves) == 60
+    and sum(1 for lay, _p in curves if "污水" in lay) == 20,
+    f"{len(curves)} 条")
+rain_only = planview.read_design(dsg, "雨水", log=lambda *_: None, only=True)
 n_rain = sum(1 for lay, _p in rain_only if "雨水" in lay)
 n_sew = sum(1 for lay, _p in rain_only if "污水" in lay)
 n_road = sum(1 for lay, _p in rain_only if "道路" in lay)
-chk("按类别过滤：雨水图元保留、污水图元剔除、道路保留",
+chk("only=True（旧行为）仍可按类别过滤：雨留、污剔、路留",
     n_rain == 20 and n_sew == 0 and n_road == 20,
     f"雨{n_rain} 污{n_sew} 路{n_road}")
 chk("路中线离管线几十米 → 判定认错图层，退回「中」",
@@ -204,7 +207,7 @@ chk("设计文字按原图层单独成层，灰 8 号",
 chk("设计文字字高随图比例缩放（2 m @1:1000 → 1.0 单位）",
     abs((_tx2["嘉唐公路"].get("h") or 0) - 1.0) < 0.05, str(_tx2["嘉唐公路"].get("h")))
 
-# 中性图层上的注记：靠「离哪类管线近」判归属，不跑到另一类带上
+# 中性层注记：v3.17 起不再判归属——两类带都照画（要少看就关图层）
 _ax3 = planview.Axis([{"x": 0.0, "y": 0.0, "sta": 0.0},
                       {"x": 100.0, "y": 0.0, "sta": 100.0}])
 _sv3 = {"pts": {}, "lines": [
@@ -216,9 +219,36 @@ _stw = planview.draw(_dw, "污水", _ax3, [dict(NODES[0])], _sv3, 10.0, 0.5, 10.
                      -5.0, 60.0, design=_ds3, log=lambda *_: None)
 _str = planview.draw(_dr, "雨水", _ax3, [dict(NODES[0])], _sv3, 10.0, 0.5, 10.0, 1.0,
                      -5.0, 60.0, design=_ds3, log=lambda *_: None)
-chk("中性层注记按「离哪类管线近」归到污水平面，不进雨水平面",
-    _stw["dtext"] == 1 and _str["dtext"] == 0,
+chk("中性层注记不判归属：雨/污两个带都照画（零取舍）",
+    _stw["dtext"] == 1 and _str["dtext"] == 1,
     f"污水 {_stw['dtext']} / 雨水 {_str['dtext']}")
+
+# 其他类别管线：默认不画；勾上后淡灰单独成层
+_sv4 = {"pts": {(30.0, -8.0): {"x": 30.0, "y": -8.0, "kind": "污水"}},
+        "lines": [
+            {"a": (0, 0), "b": (100, 0), "kind": "雨水", "geom": [(0, 0), (100, 0)]},
+            {"a": (30, 0), "b": (30, -8), "kind": "污水", "geom": [(30, 0), (30, -8)]}]}
+_da, _db = dxfexp._Doc(), dxfexp._Doc()
+_sa = planview.draw(_da, "雨水", _ax3, [dict(NODES[0])], _sv4, 10.0, 0.5, 10.0, 1.0,
+                    -5.0, 60.0, log=lambda *_: None)
+_sb = planview.draw(_db, "雨水", _ax3, [dict(NODES[0])], _sv4, 10.0, 0.5, 10.0, 1.0,
+                    -5.0, 60.0, other=True, log=lambda *_: None)
+chk("其他管线默认不画（other=False）",
+    _sa["opipes"] == 0 and not [lay for lay, _c in _da.layers if "其他" in lay],
+    f"opipes={_sa['opipes']} {[lay for lay, _c in _da.layers]}")
+chk("other=True 时叠进来，单独成层「平面-雨水-其他-污水」淡灰 9 号",
+    _sb["opipes"] == 1 and _sb["opts"] == 1
+    and ("平面-雨水-其他-污水", 9) in _db.layers,
+    f"opipes={_sb['opipes']} opts={_sb['opts']} {_db.layers}")
+
+# 设计文字：挤在一处也不丢（v3.16.1 会丢，v3.17 原位保留）
+_ds5 = planview.Design([], [("注记", 10.0, 2.0, 2.0, f"T{i}", 0.0) for i in range(4)])
+_dc = dxfexp._Doc()
+_sc = planview.draw(_dc, "雨水", _ax3, [dict(NODES[0])], {"pts": {}, "lines": []},
+                    10.0, 0.5, 10.0, 1.0, -5.0, 60.0, design=_ds5,
+                    log=lambda *_: None)
+chk("四条同名位置的设计文字一条都不丢（挤也照画）",
+    _sc["dtext"] == 4 and _sc["dover"] >= 1, f"dtext={_sc['dtext']} dover={_sc['dover']}")
 
 print("== 5. 平纵断面导出：平面带与纵断面上下对齐 ==")
 out = os.path.join(tmp, "雨水.dxf")
@@ -281,10 +311,10 @@ chk("平面管线画了实测线段（含支管）", len(pipe) >= 3, f"{len(pipe
 chk("平面只画同类：没有污水的平面管线",
     not any(l.startswith("平面-污水") for l in cnt), str(sorted(cnt)))
 
-chk("设计平面按原图层分开（雨水 + 道路中心线都在，污水不在）",
+chk("设计平面全量照搬、按原图层分开（雨水/污水/道路都在，可各自关层）",
     cnt.get("平面-雨水-设计-W-雨水", 0) > 0
-    and cnt.get("平面-雨水-设计-道路中心线", 0) > 0
-    and "平面-雨水-设计-W-污水" not in cnt,
+    and cnt.get("平面-雨水-设计-W-污水", 0) > 0
+    and cnt.get("平面-雨水-设计-道路中心线", 0) > 0,
     str([k for k in cnt if "设计" in k]))
 
 texts = [(e["layer"], str(e["d"].get("1", [""])[0]), float(e["d"]["10"][0]),

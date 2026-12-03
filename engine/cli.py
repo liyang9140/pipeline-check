@@ -394,9 +394,13 @@ def main():
     ap.add_argument("--plan-texth", type=float, default=0.0,
                     help="平面图字高（图形单位，0=按带宽自动）")
     ap.add_argument("--plan-design", default=None,
-                    help="设计平面 DXF：叠在平面带下层（按图层名含雨/污自动分类）")
+                    help="设计平面 DXF：原样叠在平面带下层（图元/文字/图层全保留，"
+                         "按原图层分开，不要看的关层）")
     ap.add_argument("--plan-center-layer", default=None,
                     help="道路中心线图层关键字（算「管位=距路中」，留空自动找中线/中心线）")
+    ap.add_argument("--plan-other", action="store_true",
+                    help="平面带里也叠其他类别管线（淡灰 9 号，图层 平面-雨/污-其他-*），"
+                         "默认只画本类")
     ap.add_argument("-v", "--verbose", action="store_true", help="逐页显示识别进度")
     a = ap.parse_args()
 
@@ -409,7 +413,8 @@ def main():
                "join_gap": a.profile_join_gap,
                "plan": not a.no_plan, "plan_width": a.plan_width,
                "plan_text_h": a.plan_texth, "plan_design": a.plan_design,
-               "plan_center_layer": a.plan_center_layer}
+               "plan_center_layer": a.plan_center_layer,
+               "plan_other": a.plan_other}
         base = os.path.splitext(a.profile_out or a.profile_dxf)[0]
         data_dir = a.profile_data or os.path.dirname(os.path.abspath(a.profile_dxf))
         res = pmod.run(a.profile_dxf, data_dir,
@@ -417,8 +422,9 @@ def main():
                        base + "_污水实测纵断面.dxf", opt)
         for k, v in res.items():
             print(f"{k}：{v['chains']} 段 / {v['nodes']} 井"
-                  f"（平面 {v.get('plan_wells', 0)} 井）→ {v['path']}"
-                  f"（横竖比例 {v['scale']}）")
+                  f"（平面 {v.get('plan_wells', 0)} 井"
+                  + (f"，叠其他管线 {v['plan_other']} 段" if v.get("plan_other") else "")
+                  + f"）→ {v['path']}（横竖比例 {v['scale']}）")
         return 0
     opt = {"enabled": not a.no_ocr, "dpi": a.dpi, "cert_pages": a.cert_pages,
            "check_pages": a.check_pages, "verbose": a.verbose,

@@ -756,6 +756,16 @@ class App:
         ttk.Label(r3c, text="（留空自动；四行排带下标注条：井号/管径/管底/管位）",
                   style="Hint.TLabel").pack(side="left", padx=3)
 
+        r3e = ttk.Frame(top)
+        r3e.pack(fill="x", padx=8, pady=(0, 2))
+        self.var_plan_other = tk.BooleanVar(value=False)
+        self.chk_plan_other = ttk.Checkbutton(
+            r3e, text="平面带含其他管线", variable=self.var_plan_other)
+        self.chk_plan_other.pack(side="left")
+        ttk.Label(r3e, text="（勾上把别的类别管线也淡灰叠进带里，看与污水/燃气/给水的"
+                            "间距；不勾只画本类。图层「平面-雨水-其他-污水」可单独关）",
+                  style="Hint.TLabel").pack(side="left", padx=4)
+
         r3d = ttk.Frame(top)
         r3d.pack(fill="x", padx=8, pady=(0, 2))
         ttk.Label(r3d, text="设计平面 DXF", width=13).pack(side="left")
@@ -789,7 +799,8 @@ class App:
         """勾掉「输出平面图」时，设计平面/路中图层一并置灰（避免误以为还在生效）。"""
         on = bool(self.var_plan.get())
         st = "normal" if on else "disabled"
-        for w in (self.ent_plan_dxf, self.btn_plan_dxf, self.ent_plan_center):
+        for w in (self.ent_plan_dxf, self.btn_plan_dxf, self.ent_plan_center,
+                  self.chk_plan_other):
             try:
                 w.configure(state=st)
             except tk.TclError:
@@ -841,6 +852,9 @@ class App:
                             if self.var_plan.get() else ""),
             "plan_center_layer": (self.var_plan_center.get().strip()
                                   if self.var_plan.get() else ""),
+            # 平面带是否叠其他类别管线（燃气/给水等一起看间距）
+            "plan_other": (bool(self.var_plan_other.get())
+                           if self.var_plan.get() else False),
         }
         out_dir = self.out_dir or os.path.join(os.path.dirname(align), "_纵断面导出")
         os.makedirs(out_dir, exist_ok=True)
@@ -850,7 +864,9 @@ class App:
             sew = os.path.join(out_dir, base + "_污水实测纵断面.dxf")
             res = profile_measured.run(align, data_dir, rain, sew, opt, self.log)
             lines = [f"{k}：{v['chains']} 段 / {v['nodes']} 井"
-                     f"（平面 {v.get('plan_wells', 0)} 井）→ {v['path']}"
+                     f"（平面 {v.get('plan_wells', 0)} 井"
+                     + (f"，叠其他管线 {v['plan_other']} 段"
+                        if v.get("plan_other") else "") + f"）→ {v['path']}"
                      for k, v in res.items()]
             self.txt_prof.delete("1.0", "end")
             self.txt_prof.insert("end", "导出完成\n" + "\n".join(lines) + "\n")

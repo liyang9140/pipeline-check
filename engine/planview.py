@@ -415,6 +415,14 @@ def _design_layer(pref, lay):
     return (pref + "设计-" + lay)[:31]
 
 
+def _other_layer(pref, k):
+    """其他类别实测管线的图层名：平面-雨水-其他-污水（认不出类别就叫「其他」）。
+
+    按类别分开成层，用户可以只开给水、只关燃气，比糊在一层里好使。
+    """
+    return (pref + "其他-" + str(k or "其他").strip())[:31]
+
+
 class Design(list):
     """设计平面图元：list of (原图层名, 折线点列)，另带 .texts。
 
@@ -444,11 +452,14 @@ def _entity_text(e):
     return (x, y or 0.0, e.get("h"), s, e.get("rot") or 0.0)
 
 
-def read_design(path, kind=None, log=print):
+def read_design(path, kind=None, log=print, only=False):
     """读设计平面 DXF → Design（图元折线 + 文字）。
 
-    kind 给定时，图层名带「雨」「污」的按类别过滤（另一类不画），
-    道路、建筑、地形等中性图层两类平面都叠。
+    v3.17 起**默认不做任何取舍**：文件里有什么就搬什么——图元、文字、
+    块内对象、图层一律原样保留，不按雨/污过滤（用户也可能做燃气、给水、
+    电力，程序无从推测谁该留下）。显示范围（带宽 × 里程长）在 draw() 里裁。
+
+    only=True 才按 kind 过滤图层名带「雨」「污」的图元（旧行为，留作备用）。
     """
     ents = profile_dxf.read_entities(path)
     try:
@@ -466,7 +477,7 @@ def read_design(path, kind=None, log=print):
     for e in ents:
         lay = (e.get("layer") or "0").strip()
         k = _kind_of_layer(lay)
-        if kind and k and k != kind:
+        if only and kind and k and k != kind:
             n_skip += 1
             continue
         tx = _entity_text(e)
@@ -598,7 +609,7 @@ def strip_h(pt):
 
 # ────────────────────────── 绘制 ──────────────────────────
 def draw(doc, kind, axis, nodes, survey, y_mid, hs, half_w, text_h,
-         x_lo, x_hi, design=None, road=None, log=print):
+         x_lo, x_hi, design=None, road=None, log=print, other=False):
     """在 (里程, 垂距) 空间里画一条平面带，返回统计。
 
     doc       dxfexp._Doc
@@ -610,8 +621,10 @@ def draw(doc, kind, axis, nodes, survey, y_mid, hs, half_w, text_h,
     half_w    半带宽（m）
     text_h    标注字高（图形单位）；带下标注条高 = strip_h(text_h)
     x_lo/x_hi 图幅横向范围（与纵断面对齐）
-    design    read_design() 结果，可空
+    design    read_design() 结果，可空（原样全画，不再按类别取舍）
     road      道路中心线折线组，用于「管位」标注，可空
+    other     True 时把**其他类别**的实测管线也叠进带里（淡色、单独图层），
+              用来判断与污水/燃气/给水等相邻管线的位置关系；默认不画
     """
     pref = f"平面-{kind}-"
     for part, c in LAYER_COLOR.get(kind, LAYER_COLOR["雨水"]).items():
@@ -630,7 +643,9 @@ def draw(doc, kind, axis, nodes, survey, y_mid, hs, half_w, text_h,
     h_name = pt * 1.0
     h_sm = pt * 0.72
     stat = {"pipes": 0, "wells": 0, "design": 0, "pts": 0,
-            "bends": 0, "skip": 0, "lead": 0, "dtext": 0, "dskip": 0, "dother": 0}
+            "bends": 0, "skip": 0, "lead": 0,
+            "dtext": 0, "dout": 0, "dover": 0,      # 设计文字：画/范围外/挤压
+            "opipes": 0, "opts": 0}                  # 其他类别管线（other=True）
 
     def seg(layer, s0, t0, s1, t1):
         """(里程, 垂距) → 图上线段，越界即裁。"""
@@ -650,76 +665,37 @@ def draw(doc, kind, axis, nodes, survey, y_mid, hs, half_w, text_h,
             if seg(nm, s0, t0, s1, t1):
                 stat["design"] += 1
 
-    # ①b 设计图的文字注记（原来只搬几何、文字全丢，带里一个字都没有）
-    # 中性图层上的注记靠「离哪类管线近」判归属：雨水注记不该跑到污水带上
-    same_seg, other_seg = [], []
-    for ln in (survey.get("lines") or []):
-        g = [p for p in (ln.get("geom") or [ln.get("a"), ln.get("b")]) if p]
-        if len(g) > 40:
-            g = g[::2] + [g[-1]]              # 抽样算距，段结构不变
-        segs = list(zip(g, g[1:]))
-        if ln.get("kind") and ln.get("kind") != kind:
-            other_seg.extend(segs)
-        else:
-            same_seg.extend(segs)
-
-    def _near2(x, y, segs):
-        best = 1e18
-        for (ax, ay), (bx, by) in segs:
-            dx, dy = bx - ax, by - ay
-            L2 = dx * dx + dy * dy
-            u = 0.0 if L2 <= 1e-12 else ((x - ax) * dx + (y - ay) * dy) / L2
-            u = 0.0 if u < 0.0 else (1.0 if u > 1.0 else u)
-            d = (x - ax - dx * u) ** 2 + (y - ay - dy * u) ** 2
-            if d < best:
-                best = d
-        return math.sqrt(best) if best < 1e18 else 1e9
-
-    occ = []                                  # 已放设计文字的矩形，防叠字
-    labeled = []                              # 已判明类别的文字，给「管底…」续行继承
+    # ①b 设计图的文字注记
+    # v3.17：设计图「零取舍」——不按雨/污判归属、不按图层名过滤、不因重叠丢弃。
+    # 用户可能做燃气、给水、电力，程序无从推测谁该留下；要少看就关图层。
+    # 这里只做三件事：按用户定义的显示范围裁（带宽 × 里程长）、原字高 × 图比例、
+    # 原本水平的仍水平（带状图把斜段拉平了，跟着世界角转会整排歪）；重叠时上下
+    # 让一层（移动而非删除），实在挤就夹回带内原位照画——一条字都不丢。
+    occ = []
     for (lay, tx, ty, th, s, rot) in (getattr(design, "texts", None) or ()):
         s = _plain(s)
         if not s:
             continue
-        if not axis.inside(tx, ty, tol=2.0):      # 管线首尾之外的注记不画
+        if not axis.inside(tx, ty, tol=2.0):      # 管线首尾之外（超出本段里程）
+            stat["dout"] += 1
             continue
-        if _kind_of_layer(lay) is None:
-            k_txt = _kind_of_text(s)
-            if k_txt is None:                     # 「管底 1.2→1.3」这类续行看它前面的行
-                for (lx, ly, lk) in reversed(labeled):
-                    if abs(lx - tx) < 8.0 and abs(ly - ty) < 8.0:
-                        k_txt = lk
-                        break
-            if k_txt:
-                # 先记账：这一行属于另一类，它下面的「管底…」续行也要跟着走
-                labeled.append((tx, ty, k_txt))
-                if k_txt != kind:
-                    stat["dother"] += 1           # 内容写明是另一类 → 不属于本带
-                    continue
-            elif same_seg and other_seg:
-                d_o = _near2(tx, ty, other_seg)
-                if d_o < 15.0 and d_o + 2.0 < _near2(tx, ty, same_seg):
-                    stat["dother"] += 1           # 明显更贴另一类管线 → 不属于本带
-                    continue
         s_l, t_l = axis.project(tx, ty)
-        if abs(t_l) > float(half_w) * 0.96:       # 带外不画（t 是米，别拿图单位比）
+        if abs(t_l) > float(half_w) * 0.98:       # 带宽以外（t 是米，别拿图单位比）
+            stat["dout"] += 1
             continue
         xx = s_l * hs
-        if xx < x_lo or xx > x_hi - pt * 0.6:     # 图幅外不画
+        if xx < x_lo or xx > x_hi - pt * 0.3:     # 图幅之外
+            stat["dout"] += 1
             continue
-        hh = pt * 0.7 if not th else th * hs
-        hh = min(max(hh, pt * 0.42), pt * 1.55)   # 夹一下，免得设计字大得盖住全带
+        hh = th * hs if (th and th > 0) else pt * 0.7   # 原字高 × 图比例，不再夹紧
         nm = _design_layer(pref, lay)
         doc.add_layer(nm, 8)
-        # 设计图注记常常成串挤在一处，硬画会糊成一团：先原地，再上下让两层，
-        # 都撞就整条不画（宁可少一条字，也不要把带压成黑块）
         w_tx = _tw(s, hh)
-        w_tx = min(w_tx, (x_hi - xx)) if w_tx > 0 else w_tx
         base = y_mid + t_l * hs
         placed = None
-        for dy in (0.0, 1.5, -1.5, 3.0, -3.0):
+        for dy in (0.0, 1.15, -1.15, 2.3, -2.3):
             yy = base + dy * hh
-            if yy - hh * 0.25 < y0 + pt * 0.15 or yy + hh * 1.15 > y1 - pt * 0.15:
+            if yy - hh * 0.25 < y0 or yy + hh * 1.15 > y1:
                 continue
             box = (xx, yy - hh * 0.25, xx + w_tx, yy + hh * 1.15)
             if any(box[0] < o[2] - 1e-9 and o[0] < box[2] - 1e-9
@@ -728,38 +704,51 @@ def draw(doc, kind, axis, nodes, survey, y_mid, hs, half_w, text_h,
             placed = (yy, box)
             break
         if placed is None:
-            stat["dskip"] += 1
-            continue
+            yy = min(max(base, y0 + hh * 0.3), y1 - hh * 1.2)   # 夹回带内，照画
+            placed = (yy, (xx, yy - hh * 0.25, xx + w_tx, yy + hh * 1.15))
+            stat["dover"] += 1
         occ.append(placed[1])
         doc.text(nm, xx, placed[0], hh, s, rot=axis.local_rot(tx, ty, rot))
         stat["dtext"] += 1
 
 
     # ② 实测管线（同类全部，含支管）
+    #    other=True 时把**别的类别**也叠进来（淡色、单独图层），便于看相邻管线的
+    #    平面位置关系；kind 为空（文件名不带 _XY/_XW，同一套数据）仍算同类，避免
+    #    单管线项目被误判成「其他」而带里空无一物。
     for ln in survey.get("lines") or []:
         k = ln.get("kind")
-        if k and k != kind:
+        same = (not k) or k == kind
+        if not same and not other:
             continue
+        lay_p = L("管线") if same else _other_layer(pref, k)
+        if not same:
+            doc.add_layer(lay_p, 9)                # 9＝淡灰，压不住本类管线
         pts = ln.get("geom") or [ln.get("a"), ln.get("b")]
         pts = [p for p in (pts or []) if p]
         if len(pts) < 2:
             continue
         q = [axis.project(px, py) for px, py in pts]
         for (s0, t0), (s1, t1) in zip(q, q[1:]):
-            if seg(L("管线"), s0, t0, s1, t1):
-                stat["pipes"] += 1
+            if seg(lay_p, s0, t0, s1, t1):
+                stat["pipes" if same else "opipes"] += 1
 
-    # ③ 该类别全部管线点（淡色小点；井边点/井盖会重叠，正常）
+    # ③ 管线点（淡色小点；井边点/井盖会重叠，正常），其他类别同理
     r_pt = max(0.18, hs * 0.30)
     for p in (survey.get("pts") or {}).values():
         k = p.get("kind")
-        if k and k != kind:
+        same = (not k) or k == kind
+        if not same and not other:
             continue
+        lay_q = L("管线点") if same else _other_layer(pref, k) + "-点"
+        if not same:
+            doc.add_layer(lay_q[:31], 253)
+            lay_q = lay_q[:31]
         s, t = axis.project(p["x"], p["y"])
         if abs(t) > half_w * 1.2 or not (x_lo <= s * hs <= x_hi):
             continue
-        doc.circle(L("管线点"), s * hs, y_mid + t * hs, r_pt)
-        stat["pts"] += 1
+        doc.circle(lay_q, s * hs, y_mid + t * hs, r_pt)
+        stat["pts" if same else "opts"] += 1
 
     # ④ 边框 + 指北针
     doc.line(L("边框"), x_lo, y0, x_hi, y0)
