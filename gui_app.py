@@ -672,7 +672,8 @@ class App:
         ttk.Label(r2, text="1:").pack(side="left")
         self.var_prof_vden = tk.StringVar(value="100")
         ttk.Entry(r2, textvariable=self.var_prof_vden, width=6).pack(side="left", padx=3)
-        ttk.Label(r2, text="（竖向夸张自动=横向分母/纵向分母）",
+        ttk.Label(r2, text="（1 m 里程 = 500/横分母 图形单位、1 m 高程 = 500/纵分母 单位，"
+                           "与设计图一致；竖向夸张=横分母/纵分母）",
                   style="Hint.TLabel").pack(side="left", padx=6)
 
         r3 = ttk.Frame(top)
@@ -680,7 +681,7 @@ class App:
         for label, var, w, d in (("井宽", "var_prof_nw", 4, "1.2"),
                                  ("井高", "var_prof_nh", 4, "1.0"),
                                  ("出头", "var_prof_cap", 4, "0.5"),
-                                 ("字高", "var_prof_th", 4, "2.5")):
+                                 ("字高", "var_prof_th", 4, "2.0")):
             ttk.Label(r3, text=label, style="Hint.TLabel").pack(side="left")
             setattr(self, var, tk.StringVar(value=d))
             ttk.Entry(r3, textvariable=getattr(self, var), width=w).pack(side="left", padx=3)
@@ -743,7 +744,7 @@ class App:
             "node_w": self._numval(self.var_prof_nw, 1.2),
             "node_h": self._numval(self.var_prof_nh, 1.0),
             "node_cap": self._numval(self.var_prof_cap, 0.5),
-            "text_h": self._numval(self.var_prof_th, 2.5),
+            "text_h": self._numval(self.var_prof_th, 2.0),
             "grid_step": self._numval(self.var_prof_step, 20.0),
             "grid_h_step": self._numval(self.var_prof_hgrid, 1.0),
             "join_gap": self._numval(self.var_prof_gap, 10.0),

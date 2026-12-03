@@ -499,6 +499,11 @@ _LAYERS = {
     "竖网格": 8, "横网格": 8, "整桩网格": 253, "标注": 2, "标题": 5,
 }
 
+# 图形单位/米（@1:1）。设计图「管线纵断面.dxf」实测：横 1:1000 时 1 m 里程 = 0.5 单位，
+# 竖 1:100 时 1 m 高程 = 5 单位 —— 两者都是 500/分母，故取 500 作统一换算系数。
+# v3.12 之前直接用「1 单位 = 1 m」（X 干脆没乘 h_den），出图比设计图整整大 2 倍。
+U_PER_M = 500.0
+
 
 def _log(log, msg):
     try:
@@ -540,11 +545,19 @@ def _chain_dn(nodes, survey, options):
 
 
 def export_measured(data, survey, path, kind, options=None, log=print):
-    """把某类（雨水/污水）的全部连续段绘制到一份 DXF。"""
+    """把某类（雨水/污水）的全部连续段绘制到一份 DXF。
+
+    图幅换算（v3.12）：横向 1 m 里程 = 500/h_den 图形单位，纵向 1 m 高程 =
+    500/v_den 单位；竖向夸张 = 两者之比 = h_den/v_den。默认 1:1000/1:100 时
+    横 0.5 单位/m、竖 5 单位/m，与设计图「管线纵断面.dxf」完全一致（旧版没乘
+    分母，出图比设计图大 2 倍，且改横向比例不生效）。
+    """
     opt = options or {}
-    h_den = float(opt.get("h_den", 1000.0))
-    v_den = float(opt.get("v_den", 100.0))
-    vexag = h_den / v_den if v_den else 10.0
+    h_den = float(opt.get("h_den", 1000.0)) or 1000.0
+    v_den = float(opt.get("v_den", 100.0)) or 100.0
+    hs = U_PER_M / h_den            # 横向：每米里程 → 图形单位
+    vs = U_PER_M / v_den            # 纵向：每米高程 → 图形单位
+    vexag = vs / hs                 # = h_den / v_den
     node_w = float(opt.get("node_w", 1.2))
     node_h = float(opt.get("node_h", 1.0))
     cap = float(opt.get("node_cap", 0.5))
@@ -577,17 +590,31 @@ def export_measured(data, survey, path, kind, options=None, log=print):
             es = [0.0]
         lo, hi = min(es), max(es)
         rows.append((ycursor, lo, hi))
-        ycursor += (hi - lo) * vexag + 85.0
+        ycursor += (hi - lo) * vs + 9.0 * vs     # 段间距 ≈ 9 m 高程当量
 
     total_nodes = 0
     for ch, (ybase, zlo, zhi) in zip(chains, rows):
         nodes = ch["nodes"]
         total_nodes += len(nodes)
-        escale = vexag
-        X = lambda s: s                      # noqa: E731
-        Y = lambda v: ybase + (v or 0) * escale  # noqa: E731
+        X = lambda s: s * hs                                  # noqa: E731
+        Y = lambda v: ybase + (v or 0) * vs                    # noqa: E731
         sta_max = ch["sta_end"] or 0.0
-        x_lo, x_hi = -8.0, sta_max + 8.0
+        x_lo, x_hi = -10.0 * hs, X(sta_max) + 10.0 * hs
+
+        # 井筒几何先算一遍：网格、井壁、管段都要按它让位
+        box = {}
+        for n in nodes:
+            if n["bottom"] is None:
+                continue
+            xc = X(n["sta"])
+            yb = Y(n["bottom"])
+            yt = (Y(n["ground"]) if n["ground"] is not None
+                  else yb + node_h * vs)
+            y1, y2 = min(yb, yt) - cap, max(yb, yt) + cap
+            dseg = n.get("dn_next") or dn
+            # 管顶在断面上的 y（管道穿越井筒的那一段），井壁在此让开
+            box[(round(n["sta"], 3), round(n["bottom"], 3))] = (
+                xc, yb, yt, y1, y2, yb, yb + dseg * vs)
 
         # ① 横向网格：按高程等间距（默认 1 m）横贯全段 + 左侧高程注记
         e0 = math.floor(zlo / grid_h) * grid_h
@@ -596,17 +623,24 @@ def export_measured(data, survey, path, kind, options=None, log=print):
         while ev <= e1 + 1e-6:
             gy = Y(ev)
             doc.line(L("横网格"), x_lo, gy, x_hi, gy)
-            doc.text(L("横网格"), x_lo - text_h * 2.2, gy - text_h * 0.34,
+            doc.text(L("横网格"), x_lo - text_h * 1.9, gy - text_h * 0.34,
                      text_h * 0.7, f"{ev:.0f}")
             ev += grid_h
 
-        # ② 竖向网格：每井一根（主网格）+ 整桩淡线 + 里程注记
-        #    竖线止于井筒顶，不能再往上穿——否则会划断井号文字（v3.10.1 修正）
+        # ② 竖向网格：每井一根（主网格），遇井筒断开——井筒里不画线，管道保持通畅
+        #    （v3.10.1 起上端止于井筒顶，v3.12 起井筒范围内整段不画）
         for n in nodes:
             gg = n["ground"] if n["ground"] is not None else n["bottom"]
-            top = Y(gg) + cap if gg is not None else Y(zhi)
-            doc.line(L("竖网格"), X(n["sta"]), top,
-                     X(n["sta"]), Y(zlo) - text_h)
+            gx = X(n["sta"])
+            g_lo = Y(zlo) - text_h
+            g_hi = (Y(gg) + cap) if gg is not None else Y(zhi)
+            b = box.get((round(n["sta"], 3), round(n["bottom"], 3))) if n["bottom"] is not None else None
+            if b and b[4] > g_lo:
+                doc.line(L("竖网格"), gx, g_lo, gx, min(b[3], g_hi))
+                if g_hi > b[4]:
+                    doc.line(L("竖网格"), gx, b[4], gx, g_hi)
+            elif g_hi > g_lo:
+                doc.line(L("竖网格"), gx, g_lo, gx, g_hi)
         s = 0.0
         last_end = -1e9
         while s <= sta_max + 1e-6:
@@ -632,23 +666,29 @@ def export_measured(data, survey, path, kind, options=None, log=print):
             dseg = a.get("dn_next") or dn
             doc.line(L("管底"), X(a["sta"]), Y(a["bottom"]),
                      X(b["sta"]), Y(b["bottom"]))
-            doc.line(L("管顶"), X(a["sta"]), Y(a["bottom"]) + dseg * escale,
-                     X(b["sta"]), Y(b["bottom"]) + dseg * escale)
+            doc.line(L("管顶"), X(a["sta"]), Y(a["bottom"]) + dseg * vs,
+                     X(b["sta"]), Y(b["bottom"]) + dseg * vs)
 
-        # ⑤ 井节点：井筒自管底贯通至地面（地面缺失时按 node_h），上下出头，四边成框
+        # ⑤ 井节点：井筒自管底贯通至地面，上下出头，四边成框；
+        #    井壁在管道穿越处断开——管道从井筒里穿过去，看着是通的（v3.12）
         row_end = [-1e9] * 4      # 井号各层右边界，用于多层错开避让
+        sub_end = [-1e9] * 4      # 井筒下方「底/埋」各层右边界
         row_max = 0               # 实际用到的最高层，标题要再往上让
         for n in nodes:
             if n["bottom"] is None:
                 continue
-            xc = X(n["sta"])
-            yb = Y(n["bottom"])
-            yt = (Y(n["ground"]) if n["ground"] is not None
-                  else yb + node_h * escale)
-            y1, y2 = min(yb, yt) - cap, max(yb, yt) + cap
+            xc, yb, yt, y1, y2, p_lo, p_hi = box[(round(n["sta"], 3),
+                                                  round(n["bottom"], 3))]
             hw = node_w / 2.0
-            doc.line(L("井节点"), xc - hw, y1, xc - hw, y2)
-            doc.line(L("井节点"), xc + hw, y1, xc + hw, y2)
+            for sgn in (-1, 1):
+                xw = xc + sgn * hw
+                if p_hi <= y1 or p_lo >= y2:        # 管不在井筒范围内
+                    doc.line(L("井节点"), xw, y1, xw, y2)
+                else:
+                    if p_lo > y1:
+                        doc.line(L("井节点"), xw, y1, xw, p_lo)
+                    if p_hi < y2:
+                        doc.line(L("井节点"), xw, p_hi, xw, y2)
             doc.line(L("井节点"), xc - hw, y1, xc + hw, y1)
             doc.line(L("井节点"), xc - hw, y2, xc + hw, y2)
             # 井号在筒顶上方：引线 + 文字，确保不压井筒、不被竖网格划断。
@@ -668,22 +708,52 @@ def export_measured(data, survey, path, kind, options=None, log=print):
             ytxt = y2 + cap + text_h * 0.15 + row * text_h * 1.45
             doc.line(L("标注"), xc, y2, xc, ytxt - text_h * 0.2)
             _ctext(doc, L("标注"), xc, ytxt, text_h, nm)
-            _ctext(doc, L("标注"), xc, y1 - text_h * 1.7, text_h * 0.7,
-                   f"底{n['bottom']:.3f}")
+            # 井筒下方「底 x.xxx / 埋 x.xx」两行：密集段同样分层往下让，
+            # 否则 5~8 m 的小间距会糊成一团（v3.12）
+            sub_h = text_h * 0.62
+            sub_w = max(_tw(f"底{n['bottom']:.3f}", sub_h),
+                        _tw(f"埋{(n['ground'] if n['ground'] is not None else 0) - n['bottom']:.2f}", sub_h))
+            sub_row = None
+            for r in range(len(sub_end)):
+                if xc - sub_w / 2.0 >= sub_end[r] + text_h * 0.35:
+                    sub_row = r
+                    break
+            if sub_row is None:
+                sub_row = min(range(len(sub_end)), key=lambda r: sub_end[r])
+            sub_end[sub_row] = xc + sub_w / 2.0
+            ysub = y1 - text_h * 1.15 - sub_row * sub_h * 2.35
+            _ctext(doc, L("标注"), xc, ysub, sub_h, f"底{n['bottom']:.3f}")
             if n["ground"] is not None:
-                _ctext(doc, L("标注"), xc, y1 - text_h * 2.8, text_h * 0.66,
+                _ctext(doc, L("标注"), xc, ysub - sub_h * 1.15, sub_h,
                        f"埋{n['ground'] - n['bottom']:.2f}")
 
-        # ⑥ 段中标注：DN / 坡度 / 长度（贴管顶）
+        # ⑥ 段中标注：两井正中间标一次管径（管顶上方，不压管线）；段太短放不下
+        #    时抬到第二行，保证「两井之间只有一个 DN」（v3.12）
+        dn_h = text_h * 0.55
+        dn_end = [-1e9] * 3        # 管径标注 3 行，右边界；短段挨着时往上错层
+        seen_x = set()
         for a, b in zip(bs, bs[1:]):
             Lseg = b["sta"] - a["sta"]
             if Lseg <= 0:
                 continue
             dseg = a.get("dn_next") or dn
-            xm = (a["sta"] + b["sta"]) / 2.0
-            ym = (Y(a["bottom"]) + Y(b["bottom"])) / 2.0 + dseg * escale
-            _ctext(doc, L("标注"), xm, ym + text_h * 0.3, text_h * 0.6,
-                   f"DN{int(dseg * 1000)}")
+            txt_dn = f"DN{int(round(dseg * 1000))}"
+            xm = X((a["sta"] + b["sta"]) / 2.0)
+            key = round(xm, 2)
+            if key in seen_x:
+                continue
+            seen_x.add(key)
+            ym = (Y(a["bottom"]) + Y(b["bottom"])) / 2.0 + dseg * vs
+            w_dn = _tw(txt_dn, dn_h)
+            r = None
+            for i in range(len(dn_end)):
+                if xm - w_dn / 2.0 >= dn_end[i] + dn_h * 0.5:
+                    r = i
+                    break
+            if r is None:
+                r = min(range(len(dn_end)), key=lambda i: dn_end[i])
+            dn_end[r] = xm + w_dn / 2.0
+            _ctext(doc, L("标注"), xm, ym + text_h * (0.35 + r * 1.15), dn_h, txt_dn)
 
         # ⑦ 段标题（井号用了多层时整体抬高，避免压住编号）
         dns = [n.get("dn_next") for n in nodes if n.get("dn_next")]
@@ -692,12 +762,13 @@ def export_measured(data, survey, path, kind, options=None, log=print):
         doc.text(L("标题"), x_lo,
                  Y(zhi) + text_h * (4.7 + row_max * 1.45), text_h * 1.35,
                  f"{kind}主管纵断面  1:{int(h_den)}/{int(v_den)}  "
-                 f"夸张{int(vexag)}×  {dn_txt}  {len(nodes)}座")
+                 f"夸张{int(round(vexag))}×  {dn_txt}  {len(nodes)}座")
 
     path = _write_or_rename(doc, path, log)
     _log(log, f"  {kind}纵断面导出：{len(chains)} 段 / {total_nodes} 井 → {os.path.basename(path)}")
     return {"kind": kind, "chains": len(chains), "nodes": total_nodes,
-            "path": path, "dn": dn, "vexag": vexag, "scale": f"1:{int(h_den)} / 1:{int(v_den)}"}
+            "path": path, "dn": dn, "vexag": vexag, "scale": f"1:{int(h_den)} / 1:{int(v_den)}",
+            "unit_h": hs, "unit_v": vs}
 
 
 def _write_or_rename(doc, path, log=print):

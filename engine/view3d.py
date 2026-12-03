@@ -435,6 +435,9 @@ class CanvasView(tk.Frame):
             self._draw_grid(w, h)
         if not lq and self.show_wells and self._area_xyz:
             self._draw_areas()
+        # ③ 井室（3D 画成有壁厚的井筒，先画管线再盖上去会让管子断开，故先画井）
+        if not lq and self.mode == "3d" and self.show_wells and self._well_a:
+            self._draw_well_bodies()
 
         # ① 管线：3D 画成有壁厚的管体（管径→像素宽度），2D/拖拽期仍画细线
         proj = self._proj(self._seg_xyz)
@@ -493,14 +496,6 @@ class CanvasView(tk.Frame):
                 if sub:
                     cv.create_text(x, y + r + 4, text=sub, fill="#666",
                                    anchor="n", font=("Microsoft YaHei UI", max(6, fs - 1)))
-            if self.mode == "3d" and self.show_wells and self._well_a:
-                wp = self._proj([(a[0], a[1], a[2]) for a in self._well_a]
-                                + [(a[0], a[1], a[3]) for a in self._well_a])
-                n = len(self._well_a)
-                for i, a in enumerate(self._well_a):
-                    x1, y1, _ = wp[i]
-                    x2, y2, _ = wp[n + i]
-                    cv.create_line(x1, y1, x2, y2, fill=a[4], width=1, dash=(2, 2))
 
         # ④ 选中高亮
         if not lq and (self._sel or self._sel_pt):
@@ -586,25 +581,71 @@ class CanvasView(tk.Frame):
                                fill=_mix(col, "#ffffff", 0.28),
                                width=max(1, int(hw * 0.45)))
 
+    def _draw_well_bodies(self):
+        """3D 井室：把每个井画成一段有壁厚的圆筒（与管体同一套画法）。
+
+        立井在屏幕上是垂直的一段：淡色筒身 + 上下椭圆 + 两条母线。
+        筒身半宽按 1.2 m 井径换算，再夹到 3.5~11 px —— 整条管网视角里
+        真实井径不足 1 px，不放大就看不出是「井」；放大后也不至于糊成柱。
+        """
+        cv = self.canvas
+        n = len(self._well_a)
+        pr = self._proj([(a[0], a[1], a[2]) for a in self._well_a]
+                        + [(a[0], a[1], a[3]) for a in self._well_a])
+        items = []
+        for i, a in enumerate(self._well_a):
+            xt, yt, dt = pr[i]
+            xb, yb, db = pr[n + i]
+            hw = max(3.5, min(11.0, abs(yt - yb) * 0.12 + self.scale * 0.35))
+            items.append(((dt + db) * 0.5, xt, yt, xb, yb, hw, a[4]))
+        items.sort(key=lambda t: t[0])          # 远的先画，近的压在上面
+        for _d, xt, yt, xb, yb, hw, col in items:
+            if max(xt, xb) + hw < 0 or min(xt, xb) - hw > self.canvas.winfo_width():
+                continue
+            body = _mix(col, "#ffffff", 0.80)
+            edge = _mix(col, "#000000", 0.78)
+            eh = max(1.6, hw * 0.45)            # 椭圆短半轴（俯视压扁）
+            cv.create_polygon(xt - hw, yt, xt + hw, yt, xb + hw, yb, xb - hw, yb,
+                              fill=body, outline="")
+            for sgn in (-1, 1):
+                cv.create_line(xt + sgn * hw, yt, xb + sgn * hw, yb,
+                               fill=edge, width=1)
+            cv.create_oval(xt - hw, yt - eh, xt + hw, yt + eh,
+                           fill=_mix(col, "#ffffff", 0.60), outline=edge, width=1)
+            cv.create_arc(xb - hw, yb - eh, xb + hw, yb + eh, start=180, extent=180,
+                          style="arc", outline=edge, width=1)
+
     def _draw_dia_labels(self, fs):
-        """每段管线在起点处标一次管径（同原工具「管径」显示项）。"""
+        """每条管线在**两井正中间**标一次管径（v3.12：原来标在起点，挤在井边）。"""
         cv = self.canvas
         keep = self._seg_keep
         used = _Slots(max(18, self.label_gap - 8))
-        last = None
-        for i, (col, gid, ln) in enumerate(self._seg_meta):
-            if gid == last:
+        seen = set()
+        for i, (col, _gid, ln) in enumerate(self._seg_meta):
+            if id(ln) in seen:
                 continue
-            last = gid
+            seen.add(id(ln))
             if keep and not keep[i]:
                 continue
             d = geom.dia(ln)
             if not d:
                 continue
-            a = self._proj([self._seg_xyz[2 * i]])[0]
-            if not self.label_all and not used.take(a[0], a[1] - 6):
+            g = geom.geom_of(ln)
+            if len(g) < 2:
                 continue
-            cv.create_text(a[0], a[1] - 6, text=f"{d:g}", fill=col,
+            zs = geom.zs_of(ln, len(g))
+            m = len(g) // 2
+            if len(g) % 2:                       # 中间正好是一个顶点
+                p = (g[m][0], g[m][1], zs[m] if zs[m] is not None else 0.0)
+            else:
+                z0 = zs[m - 1] if zs[m - 1] is not None else 0.0
+                z1 = zs[m] if zs[m] is not None else 0.0
+                p = ((g[m - 1][0] + g[m][0]) / 2.0, (g[m - 1][1] + g[m][1]) / 2.0,
+                     (z0 + z1) / 2.0)
+            a = self._proj([p])[0]
+            if not self.label_all and not used.take(a[0], a[1] - 8):
+                continue
+            cv.create_text(a[0], a[1] - 8, text=f"{d:g}", fill=col,
                            font=("Microsoft YaHei UI", max(6, fs - 1)))
 
     def _draw_sel(self, w, h, r=6):

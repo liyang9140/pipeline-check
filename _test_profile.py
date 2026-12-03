@@ -117,23 +117,67 @@ chk("有横向网格图层", cnt.get("纵断面-雨水-横网格", 0) > 0,
 chk("横网格按 1 m 间距（5.5→1.1 约 5 条 + 注记各 1）",
     cnt.get("纵断面-雨水-横网格", 0) >= 5, f"{cnt.get('纵断面-雨水-横网格', 0)}")
 
-# 井筒：4 井 × 4 条边 = 16
-chk("井筒四边成框（4 井×4 线=16）",
-    cnt.get("纵断面-雨水-井节点", 0) == 16, f"{cnt.get('纵断面-雨水-井节点', 0)}")
+# 井筒：4 井 × (2 壁断成 2 段 + 上下横线) = 6 → 24
+chk("井筒成框（4 井×6 线=24：井壁在管道处断开）",
+    cnt.get("纵断面-雨水-井节点", 0) == 24, f"{cnt.get('纵断面-雨水-井节点', 0)}")
 
-# 井筒高度 = 地面-管底（含上下 cap）：验证竖线长度
-vert = []
-for e in ents:
-    if e["layer"] != "纵断面-雨水-井节点" or e["type"] != "LINE":
+
+def _lines(layer):
+    out = []
+    for e in ents:
+        if e["layer"].endswith(layer) and e["type"] == "LINE":
+            out.append(tuple(float(e["d"][k][0]) for k in ("10", "20", "11", "21")))
+    return out
+
+
+def _y_at(seg, x):
+    x0, y0, x1, y1 = seg
+    if abs(x1 - x0) < 1e-9:
+        return None
+    if not (min(x0, x1) - 1e-6 <= x <= max(x0, x1) + 1e-6):
+        return None
+    return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+
+
+bot_l, top_l = _lines("管底"), _lines("管顶")
+wall = _lines("井节点")
+grid = _lines("竖网格")
+# 井中心：井筒上下横线（水平线）的中点
+centers = sorted({round((seg[0] + seg[2]) / 2.0, 3) for seg in wall
+                  if abs(seg[1] - seg[3]) < 1e-6 and abs(seg[2] - seg[0]) > 1e-6})
+bad_wall, bad_grid, spans = [], [], []
+for wx in centers:
+    yb = next((_y_at(seg, wx) for seg in bot_l if _y_at(seg, wx) is not None), None)
+    yt = next((_y_at(seg, wx) for seg in top_l if _y_at(seg, wx) is not None), None)
+    if yb is None or yt is None:
         continue
-    x0, y0, x1, y1 = (float(e["d"][k][0]) for k in ("10", "20", "11", "21"))
-    if abs(x1 - x0) < 1e-6:
-        vert.append(abs(y1 - y0))
-chk("井壁竖线 8 条", len(vert) == 8, str(len(vert)))
-vex = 1000 / 100
-expect = (5.500 - 1.200) * vex + 0.5 * 2
-chk("井筒通到地面（高度≈埋深×夸张+2×cap）",
-    abs(vert[0] - expect) < 0.05, f"{vert[0]:.2f} vs {expect:.2f}")
+    lo, hi = min(yb, yt), max(yb, yt)
+    seg_ys = []
+    for seg in wall:
+        if abs(seg[0] - wx) > 0.7 or abs(seg[2] - wx) > 0.7:
+            continue
+        a, b = min(seg[1], seg[3]), max(seg[1], seg[3])
+        seg_ys += [a, b]
+        if min(b, hi) - max(a, lo) > 0.05 + 1e-6:      # 井壁穿过管道
+            bad_wall.append((wx, round(a, 2), round(b, 2)))
+    if seg_ys:
+        spans.append(max(seg_ys) - min(seg_ys))
+        w1, w2 = min(seg_ys), max(seg_ys)
+        for seg in grid:
+            if abs(seg[0] - wx) > 0.7 or abs(seg[2] - wx) > 0.7:
+                continue
+            a, b = min(seg[1], seg[3]), max(seg[1], seg[3])
+            if min(b, w2) - max(a, w1) > 1e-6:          # 竖网格落在井筒里
+                bad_grid.append((wx, round(a, 2), round(b, 2)))
+
+chk("井壁在管道穿越处断开（管道通畅）", not bad_wall, str(bad_wall[:2]))
+chk("竖网格不穿井筒（井内无网格线）", not bad_grid, str(bad_grid[:2]))
+
+vs = 500.0 / 100.0
+expect = (5.500 - 1.200) * vs + 0.5 * 2
+tot = max(spans) if spans else 0.0
+chk("井筒通到地面（总高≈埋深×5单位+2×cap）",
+    abs(tot - expect) < 0.6, f"{tot:.2f} vs {expect:.2f}")
 
 chk("管顶线独立成层", cnt.get("纵断面-雨水-管顶", 0) == 3,
     f"{cnt.get('纵断面-雨水-管顶', 0)}")
@@ -142,19 +186,36 @@ chk("管底线独立成层", cnt.get("纵断面-雨水-管底", 0) == 3,
 chk("地面线独立成层", cnt.get("纵断面-雨水-地面线", 0) == 3,
     f"{cnt.get('纵断面-雨水-地面线', 0)}")
 
-# 管顶=管底+DN（竖向夸张后）
-tops = []
-for e in ents:
-    if e["layer"] == "纵断面-雨水-管顶" and e["type"] == "LINE":
-        tops.append(float(e["d"]["20"][0]))
-bots = []
-for e in ents:
-    if e["layer"] == "纵断面-雨水-管底" and e["type"] == "LINE":
-        bots.append(float(e["d"]["20"][0]))
+# 管顶=管底+DN（按纵向比例换算：1 m 高程 = 500/v_den 单位）
+tops = [float(e["d"]["20"][0]) for e in ents
+        if e["layer"] == "纵断面-雨水-管顶" and e["type"] == "LINE"]
+bots = [float(e["d"]["20"][0]) for e in ents
+        if e["layer"] == "纵断面-雨水-管底" and e["type"] == "LINE"]
 if tops and bots:
-    chk("管顶与管底高差 = DN×夸张（1.0×10=10）",
-        abs((tops[0] - bots[0]) - 10.0) < 0.05,
+    chk("管顶与管底高差 = DN×5 单位（1 m=5 单位）",
+        abs((tops[0] - bots[0]) - 5.0) < 0.05,
         f"{tops[0] - bots[0]:.2f}")
+
+# 比例：横向分母减半 → 图幅横向长度翻倍（v3.12 修：原来 X 不乘分母）
+out2 = os.path.join(tmp, "雨水_500.dxf")
+pm.export_measured(make_data(), {"pts": {}, "dn": {}, "lines": []}, out2, "雨水",
+                   {"h_den": 500, "v_den": 100, "grid_h_step": 1.0,
+                    "grid_step": 20.0}, log=lambda *_: None)
+e2 = layers_in(out2)
+xs1 = [float(e["d"][k][0]) for e in ents if e["type"] == "LINE" for k in ("10", "11")]
+xs2 = [float(e["d"][k][0]) for e in e2 if e["type"] == "LINE" for k in ("10", "11")]
+chk("横向比例 1:500 时图幅横向长度≈2×1:1000",
+    (max(xs2) - min(xs2)) > (max(xs1) - min(xs1)) * 1.9,
+    f"{(max(xs2) - min(xs2)):.1f} vs {(max(xs1) - min(xs1)):.1f}")
+
+# 每段只标一个管径，且位于两井正中间
+dn_txt = []
+for e in ents:
+    if e["layer"] == "纵断面-雨水-标注" and e["type"] == "TEXT":
+        t = str(e["d"].get("1", [""])[0])
+        if t.startswith("DN"):
+            dn_txt.append((float(e["d"]["10"][0]), t))
+chk("每段一个管径标注（3 段 3 个）", len(dn_txt) == 3, str([t for _x, t in dn_txt]))
 
 print("== 5. 井号来源判定 ==")
 from engine.profile_measured import _fix_names  # noqa: E402

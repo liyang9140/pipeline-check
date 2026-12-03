@@ -12,7 +12,7 @@ sys.path.insert(0, BASE)
 
 import tkinter as tk  # noqa: E402
 
-from engine import mdbexp, shpio, view3d, wellrec, xlsxw  # noqa: E402
+from engine import geom, mdbexp, shpio, view3d, wellrec, xlsxw  # noqa: E402
 import gui_app  # noqa: E402
 
 DATA = r"C:\Users\a\Desktop\曹治路-提交甲方\提交甲方\GXGC25041810446"
@@ -50,6 +50,54 @@ v.show_tube = False
 v.invalidate()
 v.update()
 chk(True, "关闭管体后重绘不报错")
+
+print("\n[1b] 3D 井室")
+v.show_tube = True
+v.show_wells = True
+v.invalidate()
+v.update()
+kinds = {}
+for it in v.canvas.find_all():
+    kinds[v.canvas.type(it)] = kinds.get(v.canvas.type(it), 0) + 1
+chk(len(v._well_a) > 0, f"有井室数据 {len(v._well_a)} 座")
+chk(kinds.get("polygon", 0) >= len(v._well_a), f"井室画成筒身多边形（{kinds.get('polygon', 0)} 个）")
+chk(kinds.get("arc", 0) >= len(v._well_a), f"井底画弧（{kinds.get('arc', 0)} 段）")
+v.show_wells = False
+v.invalidate()
+v.update()
+kinds0 = {}
+for it in v.canvas.find_all():
+    kinds0[v.canvas.type(it)] = kinds0.get(v.canvas.type(it), 0) + 1
+chk(kinds0.get("arc", 0) == 0, "取消「井室」后不再画井筒")
+v.show_wells = True
+
+print("\n[1c] 平面管径标注在两井中间")
+v.set_mode("2d")
+v.invalidate()
+v.update()
+calls = []
+_orig = v.canvas.create_text
+v.canvas.create_text = lambda *a, **k: (calls.append((a, k)), _orig(*a, **k))[1]
+v._draw_dia_labels(9)
+v.canvas.create_text = _orig
+want = []
+for ln in v.lines:
+    if not geom.dia(ln):
+        continue
+    g = geom.geom_of(ln)
+    zs = geom.zs_of(ln, len(g))
+    m = len(g) // 2
+    p0 = (g[m - 1][0] + g[m][0]) / 2.0 if len(g) % 2 == 0 else g[m][0]
+    p1 = (g[m - 1][1] + g[m][1]) / 2.0 if len(g) % 2 == 0 else g[m][1]
+    want.append(v._proj([(p0, p1, 0.0)])[0])
+hit = 0
+for a, _k in calls:
+    x, y = a[0], a[1]
+    if any(abs(x - w[0]) < 1.5 and abs(y - (w[1] - 8)) < 1.5 for w in want):
+        hit += 1
+chk(0 < len(calls) <= len(want),
+    f"管线最多标一次、重叠自动跳过（{len(calls)}/{len(want)}）")
+chk(hit >= len(calls) - 2, f"标注落在两井正中间（命中 {hit}/{len(calls)}）")
 v.destroy()
 
 print("\n[2] MDB 导出")
