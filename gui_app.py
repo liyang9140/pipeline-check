@@ -1074,6 +1074,21 @@ class App:
         self._pmap = {geommod.gid(p): p for p in s["points"] if geommod.gid(p)}
         # 用报告成果表回填点号（入库数据本身不带点号）
         self._attach_report_names(ctx, s["points"])
+        # 兜底：报告没解析出成果表时，沿用 build_ctx 已回填的 Name
+        # （MDB 点号，或成果表坐标匹配的结果），否则导出的 MDB/窨井表会没有井号
+        src = (ctx.get("shp") or {}).get("points") or []
+        if src:
+            by_gid = {geommod.gid(q): q for q in src if geommod.gid(q)}
+            n = 0
+            for p in s["points"]:
+                if p.get("_name"):
+                    continue
+                q = by_gid.get(geommod.gid(p))
+                if q and str(q.get("Name") or "").strip():
+                    p["_name"] = str(q["Name"]).strip()
+                    n += 1
+            if n:
+                self.log(f"   点号回填：{n} 个（沿用检查阶段已回填点号）", "dim")
         self.gv.set_data(s["points"], s["lines"], s["areas"])
         self.gv.set_marks([])
         self.clashes = []
