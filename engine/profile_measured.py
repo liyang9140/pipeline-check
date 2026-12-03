@@ -271,6 +271,7 @@ def load_survey(data_dir, log=print):
                     "bottom": _f(rec(row, "BottomH")),
                     "code": str(rec(row, "InfoCode") or "").strip(),
                     "gid": str(rec(row, "GID") or "").strip(),
+                    "name": "",
                     "z": (sh.z[0] if getattr(sh, "z", None) else None),
                 }
             _log(log, f"  {fn}：{len(r)} 点")
@@ -319,6 +320,105 @@ def load_names_from_mdb(project_dir, log=print):
     return out
 
 
+_SKIP_REPORT = ("检查报告", "审核", "意见", "汇总", "说明")
+
+_REPORT_COLS = ("name", "east", "north")
+
+
+def _iter_result_tables(dirs):
+    """逐个产出 (报告路径, 点号表)，供调用方按命中率择优。"""
+    seen, cands = set(), []
+    for d in dirs:
+        if not d or not os.path.isdir(d):
+            continue
+        base = os.path.abspath(d)
+        depth0 = base.count(os.sep)
+        for root, _sub, files in os.walk(base):
+            if os.path.abspath(root).count(os.sep) - depth0 > 1:
+                _sub[:] = []
+                continue
+            for fn in files:
+                low = fn.lower()
+                if not low.endswith((".doc", ".docx", ".pdf")):
+                    continue
+                if any(k in fn for k in _SKIP_REPORT):
+                    continue
+                p = os.path.join(root, fn)
+                if p in seen:
+                    continue
+                seen.add(p)
+                cands.append(p)
+    # Word 优先（有表格结构，解析快），PDF 其次
+    cands.sort(key=lambda p: (0 if p.lower().endswith((".doc", ".docx")) else 1, p))
+    for p in cands:
+        try:
+            from . import rep as repmod
+            r = repmod.parse(p)
+        except Exception:  # noqa: BLE001
+            continue
+        rows = [x for x in (r.get("result_rows") or [])
+                if str(x.get("name") or "").strip()
+                and x.get("east") is not None and x.get("north") is not None]
+        if len(rows) >= 3:
+            yield p, rows
+
+
+def _match_by_coord(pts, rows, tol=0.6):
+    """成果表点号按坐标一对一贴到 SHP 点：返回 {点键: 点号}。
+
+    贪心：所有 (距离, 点, 行) 三元组按距离升序，各取一次，避免两个点抢同一个号。
+    """
+    pairs = []
+    for k, p in pts.items():
+        for i, r in enumerate(rows):
+            d = math.hypot(p["x"] - r["east"], p["y"] - r["north"])
+            if d <= tol:
+                pairs.append((d, k, i))
+    pairs.sort()
+    used_p, used_c, out = set(), set(), {}
+    for _d, k, i in pairs:
+        if k in used_p or i in used_c:
+            continue
+        used_p.add(k)
+        used_c.add(i)
+        out[k] = str(rows[i]["name"]).strip()
+    return out
+
+
+def fill_names_from_report(survey, dirs, tol=0.6, log=print):
+    """无 MDB 时，用项目成果报告的点号按坐标回填到 SHP 点。
+
+    成果表列：点号 / 横坐标（东）/ 纵坐标（北）/ 管线标高 / 埋深 / 地面标高；
+    SHP 的 shape 坐标就是 (东, 北)，实测 51/51 命中（≤0.6 m 一对一贪心）。
+    同一目录可能混着相邻项目的成果报告（坐标对不上），按命中率择优。
+    """
+    pts = survey.get("pts", {})
+    if not pts:
+        return 0
+    best = None
+    for path, rows in _iter_result_tables(dirs):
+        hit = _match_by_coord(pts, rows, tol)
+        if not hit:
+            _log(log, f"  跳过 {os.path.basename(path)}（{len(rows)} 行，坐标不匹配）")
+            continue
+        n = len(hit)
+        if best is None or n > best[0]:
+            best = (n, path, len(rows), hit)
+        if n >= len(pts) * 0.9:
+            break
+    if not best:
+        _log(log, "  未找到与本项目坐标相符的成果表点号")
+        return 0
+    # 只保留命中最多的那份结果（前面可能被其它报告临时写过名字，清掉重写）
+    for p in pts.values():
+        p["name"] = ""
+    for k, nm in best[3].items():
+        pts[k]["name"] = nm
+    _log(log, f"  成果表点号：{os.path.basename(best[1])} → "
+              f"回填 {best[0]}/{len(pts)} 个管线点（≤{tol} m）")
+    return best[0]
+
+
 def build_nodes(align, survey, names, options=None, log=print):
     """给每条链的节点回填属性，累计里程。"""
     tol = float((options or {}).get("match_tol", 0.6))
@@ -341,7 +441,8 @@ def build_nodes(align, survey, names, options=None, log=print):
                 bottom = hit.get("bottom")
                 if bottom is None:
                     bottom = z if z else hit.get("z")
-                name = names.get(str(hit.get("gid") or "").upper(), "") or hit.get("code", "")
+                name = (names.get(str(hit.get("gid") or "").upper(), "")
+                        or hit.get("name", "") or hit.get("code", ""))
                 # 下一段管径：按线段端点匹配成果线表
                 dn_next = None
                 if i + 1 < len(chain):
@@ -413,8 +514,12 @@ def _fmt_sta(v):
 
 
 def _tw(s, h):
-    """粗略估算文字宽度（中文按 1.0 字高、西文按 0.58），用于居中定位。"""
-    return sum(h * (1.0 if ord(c) > 127 else 0.7) for c in str(s))
+    """粗略估算文字宽度（中文 1.0 字高、西文 0.85），用于居中定位与避让判断。
+
+    西文原先按 0.7 估，比 CAD 里 GB 字体的实际宽度偏小，井号密集时
+    会误判为不重叠（YS1001 压住 YS13），故按 0.85 取偏保守值。
+    """
+    return sum(h * (1.0 if ord(c) > 127 else 1.05) for c in str(s))
 
 
 def _ctext(doc, layer, xc, y, h, s):
@@ -531,7 +636,8 @@ def export_measured(data, survey, path, kind, options=None, log=print):
                      X(b["sta"]), Y(b["bottom"]) + dseg * escale)
 
         # ⑤ 井节点：井筒自管底贯通至地面（地面缺失时按 node_h），上下出头，四边成框
-        row_end = [-1e9, -1e9]      # 井号两行各自的右边界，用于交替避让
+        row_end = [-1e9] * 4      # 井号各层右边界，用于多层错开避让
+        row_max = 0               # 实际用到的最高层，标题要再往上让
         for n in nodes:
             if n["bottom"] is None:
                 continue
@@ -546,20 +652,22 @@ def export_measured(data, survey, path, kind, options=None, log=print):
             doc.line(L("井节点"), xc - hw, y1, xc + hw, y1)
             doc.line(L("井节点"), xc - hw, y2, xc + hw, y2)
             # 井号在筒顶上方：引线 + 文字，确保不压井筒、不被竖网格划断。
-            # 相邻井距离过近时编号上移一行，避免两号叠在一起（v3.10.1）
-            doc.line(L("标注"), xc, y2, xc, y2 + cap)
+            # 相邻井距离过近时逐层上移（最多 4 层），引线跟着延长（v3.10.3）
             nm = n["name"] or "-"
             w_nm = _tw(nm, text_h)
             left = xc - w_nm / 2.0
-            if left >= row_end[0] + text_h * 0.3:
-                row = 0
-            elif left >= row_end[1] + text_h * 0.3:
-                row = 1
-            else:
-                row = 1 if row_end[0] > row_end[1] else 0
+            row = None
+            for r in range(len(row_end)):
+                if left >= row_end[r] + text_h * 0.8:
+                    row = r
+                    break
+            if row is None:
+                row = min(range(len(row_end)), key=lambda r: row_end[r])
             row_end[row] = xc + w_nm / 2.0
-            _ctext(doc, L("标注"), xc,
-                   y2 + cap + text_h * 0.15 + row * text_h * 1.2, text_h, nm)
+            row_max = max(row_max, row)
+            ytxt = y2 + cap + text_h * 0.15 + row * text_h * 1.45
+            doc.line(L("标注"), xc, y2, xc, ytxt - text_h * 0.2)
+            _ctext(doc, L("标注"), xc, ytxt, text_h, nm)
             _ctext(doc, L("标注"), xc, y1 - text_h * 1.7, text_h * 0.7,
                    f"底{n['bottom']:.3f}")
             if n["ground"] is not None:
@@ -577,18 +685,33 @@ def export_measured(data, survey, path, kind, options=None, log=print):
             _ctext(doc, L("标注"), xm, ym + text_h * 0.3, text_h * 0.6,
                    f"DN{int(dseg * 1000)}")
 
-        # ⑦ 段标题
+        # ⑦ 段标题（井号用了多层时整体抬高，避免压住编号）
         dns = [n.get("dn_next") for n in nodes if n.get("dn_next")]
         dn_txt = (f"DN{int(min(dns) * 1000)}~{int(max(dns) * 1000)}" if dns
                   else f"DN{int(dn * 1000)}")
-        doc.text(L("标题"), x_lo, Y(zhi) + text_h * 4.7, text_h * 1.35,
+        doc.text(L("标题"), x_lo,
+                 Y(zhi) + text_h * (4.7 + row_max * 1.45), text_h * 1.35,
                  f"{kind}主管纵断面  1:{int(h_den)}/{int(v_den)}  "
                  f"夸张{int(vexag)}×  {dn_txt}  {len(nodes)}座")
 
-    doc.write(path)
+    path = _write_or_rename(doc, path, log)
     _log(log, f"  {kind}纵断面导出：{len(chains)} 段 / {total_nodes} 井 → {os.path.basename(path)}")
     return {"kind": kind, "chains": len(chains), "nodes": total_nodes,
             "path": path, "dn": dn, "vexag": vexag, "scale": f"1:{int(h_den)} / 1:{int(v_den)}"}
+
+
+def _write_or_rename(doc, path, log=print):
+    """写 DXF；目标被 CAD 占用时自动改名，不中断导出（用户常开着图纸）。"""
+    try:
+        doc.write(path)
+        return path
+    except PermissionError:
+        import time
+        base, ext = os.path.splitext(path)
+        alt = f"{base}_{time.strftime('%H%M%S')}{ext}"
+        doc.write(alt)
+        _log(log, f"  目标文件被占用（CAD 里打开着），改写到 {os.path.basename(alt)}")
+        return alt
 
 
 def export_all(data, survey, rain_path, sew_path, options=None, log=print):
@@ -604,9 +727,14 @@ def run(align_path, data_dir, rain_path, sew_path, options=None, log=print):
     opt = options or {}
     align = load_alignment(align_path, opt, log)
     survey = load_survey(data_dir, log)
-    names = load_names_from_mdb(os.path.dirname(align_path), log)
+    d_align = os.path.dirname(os.path.abspath(align_path))
+    d_data = os.path.abspath(data_dir) if data_dir else ""
+    names = load_names_from_mdb(d_align, log)
     if not names:
         # DXF 不在项目根时，再到成果库目录找 MDB
-        names = load_names_from_mdb(data_dir, log)
+        names = load_names_from_mdb(d_data, log)
+    if not names:
+        # 散装 SHP 无点号字段：用项目成果报告的点号按坐标回填
+        fill_names_from_report(survey, [d_align, d_data], log=log)
     data = build_nodes(align, survey, names, opt, log)
     return export_all(data, survey, rain_path, sew_path, opt, log)

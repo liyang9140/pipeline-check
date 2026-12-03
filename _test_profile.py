@@ -187,6 +187,23 @@ _fix_names(d4, log=lambda *_: None)
 r = [n["name"] for n in d4["雨水"][0]["nodes"]] + [n["name"] for n in d4["污水"][0]["nodes"]]
 chk("雨污各自从 01 起编（不跨类续号）", r == ["YS01", "YS02", "WS01", "WS02"], str(r))
 
+print("== 5b. 成果表点号按坐标回填 ==")
+from engine.profile_measured import _match_by_coord  # noqa: E402
+
+pts = {(100.0, 200.0): {"x": 100.0, "y": 200.0},
+       (110.0, 200.0): {"x": 110.0, "y": 200.0},
+       (500.0, 500.0): {"x": 500.0, "y": 500.0}}
+rows = [{"name": "YS1", "east": 100.02, "north": 199.98},
+        {"name": "YS9", "east": 110.0, "north": 200.03}]
+hit = _match_by_coord(pts, rows, 0.6)
+chk("坐标吻合的点贴到真井号", hit.get((100.0, 200.0)) == "YS1"
+    and hit.get((110.0, 200.0)) == "YS9", str(hit))
+chk("坐标不符的点不贴（不硬套相邻项目）", (500.0, 500.0) not in hit, str(list(hit)))
+
+rows2 = [{"name": "WS7", "east": 100.0, "north": 200.0}]
+hit2 = _match_by_coord(pts, rows2, 0.6)
+chk("一个成果点只贴一个井（不重复占号）", len(hit2) == 1, str(hit2))
+
 print("== 6. 竖网格不穿井号 ==")
 tmp2 = os.path.join(tmp, "雨水2.dxf")
 pm.export_measured(make_data(), {"pts": {}, "dn": {}, "lines": []},
