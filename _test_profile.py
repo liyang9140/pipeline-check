@@ -156,5 +156,46 @@ if tops and bots:
         abs((tops[0] - bots[0]) - 10.0) < 0.05,
         f"{tops[0] - bots[0]:.2f}")
 
+print("== 5. 井号来源判定 ==")
+from engine.profile_measured import _fix_names  # noqa: E402
+
+d1 = {"雨水": [{"nodes": [{"x": 0, "y": 0, "name": "041083"},
+                          {"x": 10, "y": 0, "name": "041083"},
+                          {"x": 20, "y": 0, "name": "041083"}]}]}
+_fix_names(d1, log=lambda *_: None)
+nm = [n["name"] for n in d1["雨水"][0]["nodes"]]
+chk("重复 InfoCode（图幅号）→ 重编 YS01/02/03", nm == ["YS01", "YS02", "YS03"], str(nm))
+
+d2 = {"雨水": [{"nodes": [{"x": 0, "y": 0, "name": "WS49"},
+                          {"x": 10, "y": 0, "name": "WS50"}]}]}
+_fix_names(d2, log=lambda *_: None)
+chk("真实井号（MDB）不被改写", d2["雨水"][0]["nodes"][0]["name"] == "WS49",
+    d2["雨水"][0]["nodes"][0]["name"])
+
+d3 = {"雨水": [{"nodes": [{"x": 0, "y": 0, "name": ""}, {"x": 10, "y": 0, "name": ""}]},
+               {"nodes": [{"x": 10, "y": 0, "name": ""}, {"x": 10, "y": 10, "name": ""}]}]}
+_fix_names(d3, log=lambda *_: None)
+a = d3["雨水"][0]["nodes"][1]["name"]
+b = d3["雨水"][1]["nodes"][0]["name"]
+chk("分叉井（同坐标）复用同一编号", a == b, f"{a} / {b}")
+
+print("== 6. 竖网格不穿井号 ==")
+tmp2 = os.path.join(tmp, "雨水2.dxf")
+pm.export_measured(make_data(), {"pts": {}, "dn": {}, "lines": []},
+                   tmp2, "雨水", {"h_den": 1000, "v_den": 100,
+                                  "grid_h_step": 1.0, "grid_step": 20.0},
+                   log=lambda *_: None)
+e2 = layers_in(tmp2)
+gy_max, txt_y = 0.0, 0.0
+for e in e2:
+    if e["layer"] != "纵断面-雨水-竖网格":
+        continue
+    gy_max = max(gy_max, float(e["d"]["21"][0]))
+    txt_y = max(txt_y, float(e["d"]["21"][0]))
+head_txt = max((float(e["d"]["20"][0]) for e in e2
+                if e["layer"] == "纵断面-雨水-标注" and e["d"].get("1")), default=0)
+chk("竖网格顶端不高于井号文字底线", gy_max <= head_txt + 0.01,
+    f"网格顶 {gy_max:.2f} vs 井号底 {head_txt:.2f}")
+
 print(f"\n通过 {PASS} 项，失败 {FAIL} 项")
 sys.exit(0 if FAIL == 0 else 1)

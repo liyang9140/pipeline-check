@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """地下管线成果质检引擎。"""
-__version__ = "3.10.0"
+__version__ = "3.10.1"
 
 from . import rules, rpt, scan, shpio, docs, rtki, rep, ocr  # noqa: F401
 from . import docxio, docxw, wordrep, clash, datasource  # noqa: F401

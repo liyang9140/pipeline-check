@@ -53,38 +53,46 @@ def _join_chains(segs, tol):
             continue
         used[i] = True
         chain = [segs[i][0], segs[i][1]]
-        # 末端延伸
+        # 末端延伸（分叉点有多条候选时优先走最长的管段＝主管方向，支管留作另链）
         while True:
             tail = chain[-1]
-            hit = None
+            hit, best = None, -1.0
             for j in range(len(segs)):
                 if used[j]:
                     continue
                 a, b = segs[j]
+                nxt = None
                 if near(a, tail):
-                    hit = (j, b)
-                    break
-                if near(b, tail):
-                    hit = (j, a)
-                    break
+                    nxt = b
+                elif near(b, tail):
+                    nxt = a
+                if nxt is None:
+                    continue
+                L = _dist(a[:2], b[:2])
+                if L > best:
+                    best, hit = L, (j, nxt)
             if not hit:
                 break
             used[hit[0]] = True
             chain.append(hit[1])
-        # 首端延伸
+        # 首端延伸（同样优先长管段）
         while True:
             head = chain[0]
-            hit = None
+            hit, best = None, -1.0
             for j in range(len(segs)):
                 if used[j]:
                     continue
                 a, b = segs[j]
+                nxt = None
                 if near(b, head):
-                    hit = (j, a)
-                    break
-                if near(a, head):
-                    hit = (j, b)
-                    break
+                    nxt = a
+                elif near(a, head):
+                    nxt = b
+                if nxt is None:
+                    continue
+                L = _dist(a[:2], b[:2])
+                if L > best:
+                    best, hit = L, (j, nxt)
             if not hit:
                 break
             used[hit[0]] = True
@@ -128,12 +136,14 @@ def load_alignment(path, options=None, log=print):
         chains = _merge_chains(chains, gap, tol)
         out[kind] = chains
         _log(log, f"  {kind}主管走向：{len(segs)} 条线 → {len(chains)} 段连续断面"
-                  f"（合并间距≤{gap:g}m）")
+                  f"（合并间距≤{gap:g}m；分叉处优先走长管段）")
         if len(chains) > 1:
-            ds = sorted(min(_dist(a[:2], b[:2]) for a in chains[i] for b in chains[j])
-                        for i in range(len(chains)) for j in range(i + 1, len(chains)))
-            _log(log, f"    段间最近间距 {ds[0]:.1f}~{ds[-1]:.1f} m；"
-                      f"若要把相邻碎段并进来，把「分段间隔」调到 > {ds[0]:.0f} m")
+            ds = sorted(d for d in (
+                min(_dist(a[:2], b[:2]) for a in chains[i] for b in chains[j])
+                for i in range(len(chains)) for j in range(i + 1, len(chains))) if d > tol)
+            if ds:
+                _log(log, f"    段间最近间距 {ds[0]:.1f}~{ds[-1]:.1f} m；"
+                          f"若要把相邻碎段并进来，把「分段间隔」调到 > {ds[0]:.0f} m")
     return {"chains": out, "path": path}
 
 
@@ -348,7 +358,37 @@ def build_nodes(align, survey, names, options=None, log=print):
                     "dn_next": dn_next,
                 })
             out[kind].append({"nodes": nodes, "sta_end": sta})
+    _fix_names(out, log)
     return out
+
+
+def _fix_names(out, log=print):
+    """InfoCode 常是图幅号（如 041083，32 个点只有 3 个值），不能当井号。
+
+    判据：有名字的点里唯一率 < 60% 即视为无效，按管线顺序重编 YS01/WS01…；
+    同一坐标（分叉井）沿用同一编号，保证图上不出现两个不同号的同一口井。
+    有 MDB 的项目走真实井号，不受影响。
+    """
+    alln = [n for chs in out.values() for c in chs for n in c["nodes"]]
+    if not alln:
+        return
+    named = [n["name"] for n in alln if n["name"]]
+    if named and len(set(named)) / len(named) >= 0.6:
+        return
+    prefix = {"雨水": "YS", "污水": "WS"}
+    seen, k = {}, 0
+    for kind, chs in out.items():
+        pf = prefix.get(kind, "P")
+        for c in chs:
+            for n in c["nodes"]:
+                key = (round(n["x"], 1), round(n["y"], 1))
+                if key not in seen:
+                    k += 1
+                    seen[key] = f"{pf}{k:02d}"
+                n["name"] = seen[key]
+    rate = f"{len(set(named)) / len(named):.0%}" if named else "0%"
+    _log(log, f"  未取到真实井号（InfoCode 唯一率 {rate}，多为图幅号），"
+              f"已按管线顺序编号 YS01/WS01…；提供项目 MDB 可回填真实井号")
 
 
 # ────────────────── 断面绘制 ──────────────────
@@ -373,7 +413,7 @@ def _fmt_sta(v):
 
 def _tw(s, h):
     """粗略估算文字宽度（中文按 1.0 字高、西文按 0.58），用于居中定位。"""
-    return sum(h * (1.0 if ord(c) > 127 else 0.58) for c in str(s))
+    return sum(h * (1.0 if ord(c) > 127 else 0.7) for c in str(s))
 
 
 def _ctext(doc, layer, xc, y, h, s):
@@ -455,17 +495,23 @@ def export_measured(data, survey, path, kind, options=None, log=print):
             ev += grid_h
 
         # ② 竖向网格：每井一根（主网格）+ 整桩淡线 + 里程注记
+        #    竖线止于井筒顶，不能再往上穿——否则会划断井号文字（v3.10.1 修正）
         for n in nodes:
             gg = n["ground"] if n["ground"] is not None else n["bottom"]
-            bb = n["bottom"] if n["bottom"] is not None else gg
-            doc.line(L("竖网格"), X(n["sta"]), Y(zhi) + text_h,
+            top = Y(gg) + cap if gg is not None else Y(zhi)
+            doc.line(L("竖网格"), X(n["sta"]), top,
                      X(n["sta"]), Y(zlo) - text_h)
         s = 0.0
+        last_end = -1e9
         while s <= sta_max + 1e-6:
             doc.line(L("整桩网格"), X(s), Y(zlo) - text_h * 1.2,
                      X(s), Y(zlo) - text_h * 3.0)
-            doc.text(L("标注"), X(s) + text_h * 0.3, Y(zlo) - text_h * 4.2,
-                     text_h * 0.75, _fmt_sta(s))
+            txt = _fmt_sta(s)
+            h_s = text_h * 0.55
+            w_s = _tw(txt, h_s)
+            if X(s) + text_h * 0.2 >= last_end + text_h * 0.25:
+                doc.text(L("标注"), X(s) + text_h * 0.2, Y(zlo) - text_h * 4.6, h_s, txt)
+                last_end = X(s) + text_h * 0.2 + w_s
             s += grid_step
 
         # ③ 地面线（成果库 GroundH）
@@ -484,6 +530,7 @@ def export_measured(data, survey, path, kind, options=None, log=print):
                      X(b["sta"]), Y(b["bottom"]) + dseg * escale)
 
         # ⑤ 井节点：井筒自管底贯通至地面（地面缺失时按 node_h），上下出头，四边成框
+        row_end = [-1e9, -1e9]      # 井号两行各自的右边界，用于交替避让
         for n in nodes:
             if n["bottom"] is None:
                 continue
@@ -497,13 +544,25 @@ def export_measured(data, survey, path, kind, options=None, log=print):
             doc.line(L("井节点"), xc + hw, y1, xc + hw, y2)
             doc.line(L("井节点"), xc - hw, y1, xc + hw, y1)
             doc.line(L("井节点"), xc - hw, y2, xc + hw, y2)
-            # 井号在筒顶（里程在下方整桩标尺上，不重复标）；管底/埋深在筒底
-            _ctext(doc, L("标注"), xc, y2 + text_h * 0.4, text_h,
-                   n["name"] or "-")
-            _ctext(doc, L("标注"), xc, y1 - text_h * 1.5, text_h * 0.7,
+            # 井号在筒顶上方：引线 + 文字，确保不压井筒、不被竖网格划断。
+            # 相邻井距离过近时编号上移一行，避免两号叠在一起（v3.10.1）
+            doc.line(L("标注"), xc, y2, xc, y2 + cap)
+            nm = n["name"] or "-"
+            w_nm = _tw(nm, text_h)
+            left = xc - w_nm / 2.0
+            if left >= row_end[0] + text_h * 0.3:
+                row = 0
+            elif left >= row_end[1] + text_h * 0.3:
+                row = 1
+            else:
+                row = 1 if row_end[0] > row_end[1] else 0
+            row_end[row] = xc + w_nm / 2.0
+            _ctext(doc, L("标注"), xc,
+                   y2 + cap + text_h * 0.15 + row * text_h * 1.2, text_h, nm)
+            _ctext(doc, L("标注"), xc, y1 - text_h * 1.7, text_h * 0.7,
                    f"底{n['bottom']:.3f}")
             if n["ground"] is not None:
-                _ctext(doc, L("标注"), xc, y1 - text_h * 2.55, text_h * 0.66,
+                _ctext(doc, L("标注"), xc, y1 - text_h * 2.8, text_h * 0.66,
                        f"埋{n['ground'] - n['bottom']:.2f}")
 
         # ⑥ 段中标注：DN / 坡度 / 长度（贴管顶）
@@ -521,9 +580,9 @@ def export_measured(data, survey, path, kind, options=None, log=print):
         dns = [n.get("dn_next") for n in nodes if n.get("dn_next")]
         dn_txt = (f"DN{int(min(dns) * 1000)}~{int(max(dns) * 1000)}" if dns
                   else f"DN{int(dn * 1000)}")
-        doc.text(L("标题"), x_lo, Y(zhi) + text_h * 3.4, text_h * 1.5,
-                 f"{kind}主管实测纵断面  横1:{int(h_den)} 竖1:{int(v_den)}"
-                 f"  竖向夸张{int(vexag)}×  管径{dn_txt}  井{len(nodes)} 座")
+        doc.text(L("标题"), x_lo, Y(zhi) + text_h * 4.7, text_h * 1.35,
+                 f"{kind}主管纵断面  1:{int(h_den)}/{int(v_den)}  "
+                 f"夸张{int(vexag)}×  {dn_txt}  {len(nodes)}座")
 
     doc.write(path)
     _log(log, f"  {kind}纵断面导出：{len(chains)} 段 / {total_nodes} 井 → {os.path.basename(path)}")
@@ -545,5 +604,8 @@ def run(align_path, data_dir, rain_path, sew_path, options=None, log=print):
     align = load_alignment(align_path, opt, log)
     survey = load_survey(data_dir, log)
     names = load_names_from_mdb(os.path.dirname(align_path), log)
+    if not names:
+        # DXF 不在项目根时，再到成果库目录找 MDB
+        names = load_names_from_mdb(data_dir, log)
     data = build_nodes(align, survey, names, opt, log)
     return export_all(data, survey, rain_path, sew_path, opt, log)
