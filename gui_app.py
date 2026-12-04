@@ -24,6 +24,7 @@ if BASE not in sys.path:
     sys.path.insert(0, BASE)
 
 from engine import cli, ocr as ocrmod, shpio, wordrep, rpt, gnsscheck, profile_dxf, profile_measured  # noqa: E402
+from engine import dbedit, dbfind  # noqa: E402  v3.18 免质检开库 + 图形编辑
 from engine import geom as geommod  # noqa: E402
 from engine import __version__  # noqa: E402
 from engine.view3d import CanvasView  # noqa: E402
@@ -55,6 +56,12 @@ class App:
         self._pmap = {}             # GID → 管点
         self._mapop_job = None      # 透明度滑条防抖
         self._map_msg_seen = ""     # 底图状态文字缓存
+        # v3.18：数据库直开与图形编辑
+        self.store = None           # dbedit.Store（当前库的可编辑视图）
+        self.sel_items = []         # [(kind, obj)] 当前选中要素
+        self.dbs = []               # 扫描到的数据库
+        self.db_root = ""           # 扫描根目录
+        self.loading_db = False
 
         root.title(f"{APP_TITLE}  v{__version__}")
         root.geometry("1360x860")
@@ -86,6 +93,10 @@ class App:
         if getattr(self.gv, "measure_mode", False):
             self.gv._cancel_box()      # 视图内自行处理：取消起点或退出量距
             return "break"
+        if getattr(self.gv, "sel_box_mode", False):
+            self.gv.set_sel_box_mode(False)
+            self.var_status.set("已退出框选要素")
+            return "break"
         if getattr(self.gv, "box_mode", False) or self.gv._box_start:
             self.gv.set_box_mode(False)
             self.var_status.set("已退出拉框选线，可正常平移/旋转")
@@ -113,6 +124,10 @@ class App:
         self.btn_run = ttk.Button(bar, text="开始检查", width=11, style="Run.TButton",
                                   command=self.start)
         self.btn_run.pack(side="left", padx=(8, 0))
+        # v3.18：只开数据库（不跑质检）—— 选目录后自动扫描，这里也可手动触发
+        self.btn_db = ttk.Button(bar, text="打开数据库…", width=12,
+                                 command=self.open_db_dialog)
+        self.btn_db.pack(side="left", padx=(6, 0))
         self.btn_word = ttk.Button(bar, text="导出 Word", width=11, state="disabled",
                                    command=self.export_word)
         self.btn_word.pack(side="left", padx=4)
@@ -227,6 +242,22 @@ class App:
 
     # ── 页2：图形与核查（2D/3D + 表 + 统计 + 纵断面 + 导出）──
     def _build_view_tab(self):
+        # 行0：数据库（v3.18，选目录即自动扫描；不跑质检也能看 2D/3D 并编辑）
+        bar_db = ttk.Frame(self.tab_view)
+        bar_db.pack(fill="x", padx=6, pady=(6, 2))
+        ttk.Label(bar_db, text="数据库", style="Hint.TLabel").pack(side="left")
+        self.var_db = tk.StringVar()
+        self.cb_db = ttk.Combobox(bar_db, textvariable=self.var_db, width=46,
+                                  state="readonly", font=FONT_S)
+        self.cb_db.pack(side="left", padx=(4, 4))
+        self.cb_db.bind("<<ComboboxSelected>>", self.on_db_pick)
+        ttk.Button(bar_db, text="重新扫描", width=9,
+                   command=self.rescan_db).pack(side="left")
+        ttk.Button(bar_db, text="打开…", width=6,
+                   command=self.open_db_dialog).pack(side="left", padx=4)
+        self.lbl_db = ttk.Label(bar_db, text="未载入数据库", style="Hint.TLabel")
+        self.lbl_db.pack(side="right")
+
         # 行1：模式 / 视角 / 字号 / 夸张
         bar = ttk.Frame(self.tab_view)
         bar.pack(fill="x", padx=6, pady=(6, 2))
@@ -330,6 +361,55 @@ class App:
         self.lbl_typeinfo = ttk.Label(bar3, text="", style="Hint.TLabel")
         self.lbl_typeinfo.pack(side="right")
 
+        # 行4：编辑（v3.18）—— 选中/框选 → 增删改 → 保存/导出，库结构不变
+        bar_e1 = ttk.Frame(self.tab_view)
+        bar_e1.pack(fill="x", padx=6, pady=(0, 2))
+        ttk.Label(bar_e1, text="编辑", style="Hint.TLabel").pack(side="left")
+        self.var_selbox = tk.BooleanVar(value=False)
+        self.chk_selbox = ttk.Checkbutton(bar_e1, text="框选要素", variable=self.var_selbox,
+                                          command=self.toggle_sel_box)
+        self.chk_selbox.pack(side="left", padx=(4, 2))
+        self.btn_selclr = ttk.Button(bar_e1, text="清空选择", width=8,
+                                     command=self.clear_selection)
+        self.btn_selclr.pack(side="left", padx=2)
+        ttk.Separator(bar_e1, orient="vertical").pack(side="left", fill="y", padx=6)
+        self.btn_eattr = ttk.Button(bar_e1, text="编辑属性…", width=10,
+                                    command=self.edit_attr)
+        self.btn_eattr.pack(side="left", padx=2)
+        self.btn_ecopy = ttk.Button(bar_e1, text="复制", width=6,
+                                    command=self.duplicate_sel)
+        self.btn_ecopy.pack(side="left", padx=2)
+        self.btn_eadd = ttk.Button(bar_e1, text="新增点", width=7,
+                                   command=self.add_point)
+        self.btn_eadd.pack(side="left", padx=2)
+        self.btn_edel = ttk.Button(bar_e1, text="删除", width=6,
+                                   command=self.delete_sel)
+        self.btn_edel.pack(side="left", padx=2)
+        self.btn_eundo = ttk.Button(bar_e1, text="撤销", width=6,
+                                    command=self.undo_edit)
+        self.btn_eundo.pack(side="left", padx=2)
+        self.lbl_edit = ttk.Label(bar_e1, text="未选中要素", style="Hint.TLabel")
+        self.lbl_edit.pack(side="right")
+
+        bar_e2 = ttk.Frame(self.tab_view)
+        bar_e2.pack(fill="x", padx=6, pady=(0, 4))
+        ttk.Label(bar_e2, text="写回", style="Hint.TLabel").pack(side="left")
+        self.btn_esave = ttk.Button(bar_e2, text="保存到数据库", width=13,
+                                    command=self.save_db)
+        self.btn_esave.pack(side="left", padx=(4, 2))
+        self.btn_esaveas = ttk.Button(bar_e2, text="另存为…", width=8,
+                                      command=self.save_db_as)
+        self.btn_esaveas.pack(side="left", padx=2)
+        ttk.Separator(bar_e2, orient="vertical").pack(side="left", fill="y", padx=6)
+        ttk.Label(bar_e2, text="导出选中", style="Hint.TLabel").pack(side="left")
+        for txt, k in (("DXF", "dxf"), ("CSV", "csv"), ("SHP", "shp")):
+            ttk.Button(bar_e2, text=txt, width=5,
+                       command=lambda kk=k: self.export_sel(kk)).pack(side="left", padx=2)
+        ttk.Label(bar_e2,
+                  text="（只改要素；.shp/.shx/.dbf 按原字段、原 Z 型、GBK 回写，"
+                       ".prj/.mdb 不动，写前自动备份）",
+                  style="Hint.TLabel").pack(side="left", padx=8)
+
         # 主体：左=图形/表/统计，右=属性/工具
         pw = ttk.PanedWindow(self.tab_view, orient="horizontal")
         pw.pack(fill="both", expand=True, padx=6, pady=(0, 4))
@@ -340,7 +420,9 @@ class App:
         left.add(gfx, text=" 图形 ")
         self.gv = CanvasView(gfx, on_status=self.on_view_status,
                              on_pick=self.on_view_pick, on_box=self.on_box_select,
-                             on_box_mode=self.on_box_mode)
+                             on_box_mode=self.on_box_mode,
+                             on_select=self.on_select_items,
+                             on_selbox=self.on_selbox)
         self.view = self.gv                      # 兼容旧引用
         self.gv.pack(fill="both", expand=True)
         self._auto_map_params()                  # 找得到「默认参数.json」就用它
@@ -1015,9 +1097,11 @@ class App:
         self.sp_pages.configure(state="normal" if on else "disabled")
 
     def pick_dir(self):
-        d = filedialog.askdirectory(title="选择待检查项目目录")
+        d = filedialog.askdirectory(title="选择待检查项目目录（含子目录里的数据库会自动加载）")
         if d:
             self.var_dir.set(os.path.normpath(d))
+            # v3.18：选完目录立刻找库并出图，不必等「开始检查」
+            self.scan_dbs(os.path.normpath(d), auto_open=True)
 
     # ══════════════════ 运行检查 ══════════════════
     def start(self):
@@ -1067,6 +1151,16 @@ class App:
                     self.log(payload, tag)
                 elif kind == "done":
                     self.on_done(*payload)
+                elif kind == "dbs":
+                    self.on_dbs_ready(*payload)
+                elif kind == "db_ctx":
+                    self.on_db_ctx(payload)
+                elif kind == "db_err":
+                    self.loading_db = False
+                    self.lbl_db.configure(text="数据库载入失败")
+                    self.var_status.set("数据库载入失败")
+                    self.log(payload, "err")
+                    messagebox.showerror("数据库载入失败", "详见运行日志。")
                 elif kind == "gnss_done":
                     self.fill_gnss(payload)
                 elif kind == "gnss_err":
@@ -1179,12 +1273,23 @@ class App:
             self.var_view.set("该项目未发现 SHP 入库数据")
             return
         try:
-            s = shpio.load(d, log=lambda *a: None)
+            # v3.18：优先走可编辑 Store —— 要素带 _oid，选择/编辑/回写共用同一套对象
+            self.store = self._make_store(d, ctx)
+            s = self._shp_from_store()
+            self._shp = s
+            self._shp_dir = d
         except Exception as e:  # noqa: BLE001
-            self.var_view.set(f"SHP 读取失败：{e}")
-            return
-        self._shp = s
-        self._shp_dir = d
+            self.log(f"可编辑层加载失败，退回只读视图：{e}", "err")
+            self.store = None
+            try:
+                s = shpio.load(d, log=lambda *a: None)
+            except Exception as e2:  # noqa: BLE001
+                self.var_view.set(f"SHP 读取失败：{e2}")
+                return
+            self._shp = s
+            self._shp_dir = d
+        self.sel_items = []
+        self.gv.sel_oids = []
         self._pmap = {geommod.gid(p): p for p in s["points"] if geommod.gid(p)}
         # 用报告成果表回填点号（入库数据本身不带点号）
         self._attach_report_names(ctx, s["points"])
@@ -1222,6 +1327,7 @@ class App:
         self.lbl_vinfo.configure(text=n)
         self.var_view.set(n)
         self.fill_len_table(ctx)
+        self._update_edit_status()
 
     def _attach_report_names(self, ctx, points):
         """把报告成果表的点号按坐标匹配到入库点（容差 0.006 m）。"""
@@ -1491,6 +1597,11 @@ class App:
         if kind == "point":
             self.lbl_attr.configure(text=geommod.name_of(obj) or "管线点")
             head = f"── 管线点 {geommod.name_of(obj) or geommod.gid(obj)[:8]} ──\n"
+        elif kind == "area":
+            self.lbl_attr.configure(text=f"井室 {geommod.ptype(obj) or ''}".strip())
+            head = (f"── 井室面 {geommod.ptype(obj)} "
+                    f"{obj.get('PgType') or ''} ──\n")
+            self.sel_line = None
         else:
             self.lbl_attr.configure(text=f"管段 {geommod.ptype(obj)}")
             head = (f"── 管线段 {geommod.TYPE_NAME.get(geommod.ptype(obj), geommod.ptype(obj))}"
@@ -1516,19 +1627,25 @@ class App:
         if not sel:
             return
         iid = sel[0]
+
+        def _find(coll):
+            # iid 首先是 _oid；老数据没有 _oid 时退回 GID
+            return (next((q for q in coll if str(q.get("_oid") or "") == iid), None)
+                    or next((q for q in coll if geommod.gid(q) == iid), None))
+
         if tv is self.tv_gpt:
-            p = self._pmap.get(iid)
+            p = self._pmap.get(iid) or _find(self.gv.points)
             if not p:
                 return
             self.on_view_pick("point", p)
-            self.gv.select(iid, "point")
+            self.gv.set_sel_oids([str(p.get("_oid") or geommod.gid(p))])
             self.gv.zoom_to_point(p)
         else:
-            ln = next((q for q in self.gv.lines if geommod.gid(q) == iid), None)
+            ln = _find(self.gv.lines)
             if not ln:
                 return
             self.on_view_pick("line", ln)
-            self.gv.select(iid, "line")
+            self.gv.set_sel_oids([str(ln.get("_oid") or geommod.gid(ln))])
             self.gv.zoom_to_line(ln)
 
     def on_box_select(self, x0, y0, x1, y1):
@@ -1556,6 +1673,412 @@ class App:
         self.var_status.set(
             f"框选 {len(sel)} 段 → {len(paths)} 条路径（接头容差 {tol:g} m 内串接，"
             f"{n_in} 段全部完整显示；窗口顶部下拉可切换路径）")
+
+    # ══════════════════ 数据库直开（v3.18） ══════════════════
+    # 用户诉求：选个文件夹，只要它下面（含子目录）有 GXGC 数据库，就直接出 2D/3D，
+    # 并能对数据库做所有操作，不必先点「开始检查」。这里全程不解析 PDF、不跑规则。
+    def open_db_dialog(self):
+        d = filedialog.askdirectory(
+            title="选择数据库目录（也可选上层目录，自动找子目录里的库）")
+        if not d:
+            return
+        d = os.path.normpath(d)
+        if not (self.var_dir.get() or "").strip():
+            self.var_dir.set(d)
+        self.scan_dbs(d, auto_open=True)
+
+    def rescan_db(self):
+        d = (self.var_dir.get() or "").strip().strip('"')
+        if not d or not os.path.isdir(d):
+            d = filedialog.askdirectory(title="选择要扫描的目录")
+            if not d:
+                return
+            d = os.path.normpath(d)
+            self.var_dir.set(d)
+        self.scan_dbs(d, auto_open=False)
+
+    def scan_dbs(self, root, auto_open=True):
+        if self.loading_db:
+            return
+        self.loading_db = True
+        self.db_root = root
+        self.lbl_db.configure(text="正在查找数据库…")
+        self.var_status.set("正在扫描目录下的数据库（含子目录）…")
+        threading.Thread(target=self._scan_work, args=(root, auto_open),
+                         daemon=True).start()
+
+    def _scan_work(self, root, auto_open):
+        try:
+            dbs = dbfind.find(root, log=lambda m: self.q.put(("log", str(m))))
+            self.q.put(("dbs", (root, dbs, auto_open)))
+        except Exception:  # noqa: BLE001
+            self.q.put(("db_err", traceback.format_exc()))
+
+    def on_dbs_ready(self, root, dbs, auto_open):
+        self.dbs = dbs
+        # 下拉只显示「库名 | 上级目录名」，完整路径在日志里
+        self.cb_db.configure(values=[
+            f"{d['name']}   |   {os.path.basename(os.path.dirname(d['dir'])) or '…'}"
+            for d in dbs])
+        vis = [d for d in dbs if d["kind"] in ("shp", "zip")]
+        if not dbs:
+            self.loading_db = False
+            self.lbl_db.configure(text="未发现数据库")
+            self.var_status.set("该目录（含子目录）未发现 GXGC 数据库")
+            self.log("未发现数据库：需要 .shp，或含 .shp 的 .zip", "err")
+            return
+        if not vis:
+            self.loading_db = False
+            self.lbl_db.configure(text=f"发现 {len(dbs)} 个 MDB（无几何）")
+            self.var_status.set("只找到 .mdb，没有 SHP 几何，无法显示 2D/3D")
+            messagebox.showinfo(
+                "只有 MDB",
+                "所选目录下只找到 .mdb（属性库），没有 SHP 几何数据。\n"
+                "请选择同时含 .shp（或含 .shp 的 .zip）的目录。")
+            return
+        self.lbl_db.configure(text=f"发现 {len(vis)} 个数据库，正在载入…")
+        self.log(f"发现数据库 {len(vis)} 个", "ok")
+        # 默认载入第一个（用户可在下拉里切换）
+        self.load_db(vis[0])
+
+    def on_db_pick(self, _e=None):
+        i = self.cb_db.current()
+        if not (0 <= i < len(self.dbs)):
+            return
+        d = self.dbs[i]
+        if d["kind"] == "mdb":
+            messagebox.showinfo(
+                "只有 MDB", "该目录只有 .mdb，没有 SHP 几何，无法显示 2D/3D。")
+            return
+        self.load_db(d)
+
+    def load_db(self, db):
+        self.loading_db = True
+        self._loading_dir = db["dir"]
+        self.lbl_db.configure(text=f"正在载入 {db['name']}…")
+        self.var_status.set(f"正在载入数据库：{db['name']}")
+        threading.Thread(target=self._load_db_work, args=(db,), daemon=True).start()
+
+    def _load_db_work(self, db):
+        try:
+            ctx = dbfind.build_ctx(
+                db, log=lambda m: self.q.put(("log", str(m))))
+            self.q.put(("db_ctx", ctx))
+        except Exception:  # noqa: BLE001
+            self.q.put(("db_err", traceback.format_exc()))
+
+    def on_db_ctx(self, ctx):
+        self.loading_db = False
+        self.cur = (ctx, [])
+        self.lbl_proj.configure(text=ctx["name"])
+        self.lbl_count.configure(text="直接开库（未跑质检）")
+        for i, d in enumerate(self.dbs):
+            if os.path.normcase(os.path.abspath(d["dir"])) == \
+                    os.path.normcase(os.path.abspath(ctx["dir"])):
+                self.cb_db.current(i)
+                break
+        self.load_view(ctx)
+        n = self._shp or {}
+        self.lbl_db.configure(
+            text=f"{ctx['name']}：点 {len(n.get('points') or [])} / "
+                 f"线 {len(n.get('lines') or [])} / 面 {len(n.get('areas') or [])}"
+                 f"（可编辑）")
+        # 没跑质检 → 结果类导出不可用；图形/数据库类操作全部可用
+        for b in (self.btn_word, self.btn_html, self.btn_dxf):
+            b.configure(state="disabled")
+        try:
+            self.nb.select(self.tab_view)
+        except tk.TclError:
+            pass
+        self.var_status.set(
+            f"数据库已打开：{ctx['name']}（2D 可点选/框选，编辑后点「保存到数据库」）")
+        self._update_edit_status()
+
+    # ── 选择 ──
+    def toggle_sel_box(self):
+        on = bool(self.var_selbox.get())
+        if on and self.gv.mode != "2d":
+            self.var_mode.set("2d")
+            self.on_mode()
+        self.gv.set_sel_box_mode(on)
+
+    def clear_selection(self):
+        self.gv.set_sel_oids([])
+        self.var_status.set("已清空选择")
+
+    def on_select_items(self, objs):
+        self.sel_items = list(objs or [])
+        self._update_edit_status()
+        if len(self.sel_items) == 1:
+            kind, obj = self.sel_items[0]
+            if kind == "area":
+                self.on_view_pick("area", obj)
+        elif len(self.sel_items) > 1:
+            self.lbl_attr.configure(text=f"已选 {len(self.sel_items)} 个要素")
+            self.attr.delete("1.0", "end")
+            self.attr.insert("end", self._sel_breakdown())
+
+    def _sel_breakdown(self):
+        c = {"point": 0, "line": 0, "area": 0}
+        for k, _o in self.sel_items:
+            c[k] = c.get(k, 0) + 1
+        out = [f"选中要素：{len(self.sel_items)} 个", ""]
+        for k, name in (("point", "管线点"), ("line", "管线段"), ("area", "井室面")):
+            if c[k]:
+                out.append(f"  {name}：{c[k]}")
+        out += ["", "可执行：复制 / 删除 / 导出选中",
+                "单点选择后才能「编辑属性」。"]
+        return "\n".join(out)
+
+    def on_selbox(self, x0, y0, x1, y1, additive=False):
+        if self.gv.mode != "2d":
+            messagebox.showinfo("提示", "框选请在 2D 平面模式下使用")
+            return
+        hits = self.gv.items_in_box(x0, y0, x1, y1)
+        oids = [str(o.get("_oid") or geommod.gid(o) or "") for _k, o in hits]
+        if additive:
+            merged = list(dict.fromkeys(list(self.gv.sel_oids) + oids))
+        else:
+            merged = [o for o in oids if o]
+        self.gv.set_sel_oids(merged)
+        c = {"point": 0, "line": 0, "area": 0}
+        for k, _o in self.sel_items:
+            c[k] = c.get(k, 0) + 1
+        self.var_status.set(
+            f"框选：点 {c['point']} / 线 {c['line']} / 面 {c['area']}"
+            + ("（已累加）" if additive else "")
+            + "　—— Ctrl+点击可加选/减选")
+
+    def _update_edit_status(self):
+        c = {"point": 0, "line": 0, "area": 0}
+        for k, _o in self.sel_items:
+            c[k] = c.get(k, 0) + 1
+        n = len(self.sel_items)
+        dirty = bool(self.store and self.store.dirty())
+        txt = (f"已选 {n} 个（点 {c['point']} / 线 {c['line']} / 面 {c['area']}）"
+               if n else "未选中要素")
+        if dirty:
+            txt += "　· 有未保存修改"
+        self.lbl_edit.configure(text=txt)
+        has = bool(self.store)
+        for b in (self.btn_eadd, self.btn_esave, self.btn_esaveas):
+            b.configure(state="normal" if has else "disabled")
+        self.btn_eattr.configure(state="normal" if has and n == 1 else "disabled")
+        for b in (self.btn_ecopy, self.btn_edel):
+            b.configure(state="normal" if has and n else "disabled")
+        self.btn_eundo.configure(state="normal" if has and dirty else "disabled")
+
+    # ── 编辑 ──
+    def edit_attr(self):
+        if not self.store or len(self.sel_items) != 1:
+            messagebox.showinfo("提示", "请在图形上选中**一个**要素后再编辑属性")
+            return
+        kind, obj = self.sel_items[0]
+        AttrDialog(self.root, self.store, kind, obj, self._apply_attr)
+
+    def _apply_attr(self, kind, obj, fields, geo):
+        if not self.store:
+            return
+        if self.store.update(obj["_oid"], fields=fields, geo=geo):
+            self.log(f"已修改 1 个{({'point': '点', 'line': '线', 'area': '面'})[kind]}"
+                     f"（未保存，点「保存到数据库」写回）", "ok")
+            self._refresh_edit_view(keep_sel=True)
+
+    def duplicate_sel(self):
+        if not self.store or not self.sel_items:
+            return
+        oids = [o["_oid"] for _k, o in self.sel_items]
+        new = self.store.duplicate(oids)
+        self._refresh_edit_view(keep_sel=False)
+        self.gv.set_sel_oids(new)
+        self.var_status.set(f"已复制 {len(new)} 个要素（平移 0.3 m，可再「编辑属性」调坐标）")
+
+    def add_point(self):
+        if not self.store:
+            messagebox.showinfo("提示", "请先打开一个数据库")
+            return
+        prefer, e, n, z = None, self.gv.cx, self.gv.cy, None
+        if self.sel_items and self.sel_items[0][0] == "point":
+            src = self.sel_items[0][1]
+            prefer = src.get("_shp")
+            e, n = src["_east"] + 0.5, src["_north"] + 0.5
+            z = src.get("_z")
+        oid = self.store.add_point(e, n, z, prefer=prefer)
+        if not oid:
+            messagebox.showwarning("无法新增", "该数据库里没有管线点文件（*P.shp）")
+            return
+        self._refresh_edit_view(keep_sel=False)
+        self.gv.set_sel_oids([oid])
+        self.log(f"新增 1 个点（东 {e:.3f} 北 {n:.3f}），请补属性后保存", "ok")
+        self.edit_attr()
+
+    def delete_sel(self):
+        if not self.store or not self.sel_items:
+            return
+        n = len(self.sel_items)
+        if not messagebox.askyesno(
+                "删除要素",
+                f"删除选中的 {n} 个要素？\n\n"
+                "只在内存里标记删除，点「保存到数据库」才写回；\n"
+                "写回前会自动备份，随时可用「撤销」还原。"):
+            return
+        cnt = self.store.delete([o["_oid"] for _k, o in self.sel_items])
+        self._refresh_edit_view(keep_sel=False)
+        self.var_status.set(f"已删除 {cnt} 个要素（未保存）")
+
+    def undo_edit(self):
+        if not self.store:
+            return
+        label = self.store.undo()
+        if not label:
+            return
+        self._refresh_edit_view(keep_sel=True)
+        self.log(f"已撤销：{label}", "ok")
+        self.var_status.set(f"已撤销：{label}")
+
+    def save_db(self):
+        if not self.store:
+            return
+        if not self.store.dirty():
+            messagebox.showinfo("提示", "没有需要保存的修改")
+            return
+        if not messagebox.askyesno(
+                "保存到数据库",
+                f"把修改写回：\n{self.store.folder}\n\n"
+                "· 只重写 .shp / .shx / .dbf，字段名/类型/宽度、Z 型、GBK 编码全部保持原样\n"
+                "· .prj / .cpg / .mdb 一个字节都不动\n"
+                "· 写前自动备份到同目录 _编辑备份_<时间>\n\n确认写回？"):
+            return
+        try:
+            res = self.store.save()
+        except Exception:  # noqa: BLE001
+            messagebox.showerror("保存失败", traceback.format_exc()[-1100:])
+            return
+        self._refresh_edit_view(keep_sel=False)
+        self.log(f"已写回数据库：{res['n']} 个要素"
+                 + (f"；备份 {os.path.basename(res['backup'])}" if res.get("backup") else ""),
+                 "ok")
+        self.var_status.set(f"已保存：{res['n']} 个要素 → {res['dir']}")
+        messagebox.showinfo(
+            "保存完成",
+            f"已写回 {res['n']} 个要素。\n\n"
+            f"目录：{res['dir']}\n"
+            + (f"备份：{os.path.basename(res['backup'])}\n" if res.get("backup") else "")
+            + "\n注意：.mdb 属性库未改写（本工具只改 SHP 几何与属性）。")
+
+    def save_db_as(self):
+        if not self.store:
+            return
+        d = filedialog.askdirectory(title="另存为一个新的 GXGC 数据库文件夹")
+        if not d:
+            return
+        if os.path.abspath(d) == os.path.abspath(self.store.folder):
+            messagebox.showwarning("目录相同", "请选择一个不同的文件夹（原地覆盖请用「保存到数据库」）")
+            return
+        try:
+            res = self.store.save(out_dir=d)
+        except Exception:  # noqa: BLE001
+            messagebox.showerror("另存失败", traceback.format_exc()[-1100:])
+            return
+        self.log(f"已另存数据库：{d}（{res['n']} 个要素）", "ok")
+        messagebox.showinfo("另存完成", f"已写出 {res['n']} 个要素到：\n{d}\n\n"
+                                        "SHP 三件套按原结构重写，.prj/.mdb 一并复制。")
+
+    def export_sel(self, kind):
+        if not self.store:
+            messagebox.showinfo("提示", "请先打开一个数据库")
+            return
+        oids = [o for o in (self.gv.sel_oids or [])]
+        if not oids:
+            messagebox.showinfo("提示", "请先选中要素（点选，或勾「框选要素」拉框）")
+            return
+        n = len(oids)
+        if kind == "dxf":
+            p = self._ask_save("选中要素.dxf", [("DXF", "*.dxf")])
+            if not p:
+                return
+            m = self.store.export_dxf(p, oids)
+            self.log(f"导出选中 DXF：{m} 个要素 → {p}", "ok")
+        elif kind == "csv":
+            p = self._ask_save("选中要素.csv", [("CSV", "*.csv")])
+            if not p:
+                return
+            m = self.store.export_csv(p, oids)
+            self.log(f"导出选中 CSV：{m} 个要素 → {p}", "ok")
+        else:
+            d = filedialog.askdirectory(title="选择导出文件夹（按原文件名与字段输出）")
+            if not d:
+                return
+            m = self.store.export_shp(d, oids)
+            self.log(f"导出选中 SHP：{m} 个要素 → {d}", "ok")
+        self.var_status.set(f"已导出 {n} 个选中要素（{kind.upper()}）")
+
+    def _make_store(self, d, ctx=None):
+        """建可编辑 Store，并把质检/MDB 阶段回填的井号并进去（SHP 里没有该字段）。
+
+        注意：Name 只存在内存里（GXGC 的 XWSP 没有 Name 列），保存时不会凭空造字段，
+        所以「改井号」改的是内存显示，写回数据库以 SHP 原字段为准。
+        """
+        st = dbedit.Store(d, log=self.log)
+        src = ((ctx or {}).get("shp") or {}).get("points") or []
+        if src:
+            by = {}
+            for q in src:
+                g = geommod.gid(q)
+                if g:
+                    by.setdefault(g, q)
+            for p in st.of_kind("point"):
+                q = by.get(geommod.gid(p))
+                if not q:
+                    continue
+                for k in ("Name", "_name", "BottomH", "GroundH", "RoadName"):
+                    if p.get(k) in (None, "") and q.get(k) not in (None, ""):
+                        p[k] = q[k]
+        return st
+
+    def _schemas_of(self):
+        """按 Store 读到的字段定义，还原 shpio.load 的 schemas（导出 SHP 复用）。"""
+        out = {}
+        key = {"point": "P", "line": "L", "area": "A"}
+        for _fn, m in (self.store.files if self.store else {}).items():
+            k = key.get(m.get("kind"))
+            if not k or k in out:
+                continue
+            out[k] = [("DeletionFlag", "C", 1, 0)] + [
+                (f.name, str(f.field_type), f.size, f.decimal) for f in m["fields"]]
+        return out
+
+    def _shp_from_store(self):
+        st = self.store
+        old = self._shp if isinstance(self._shp, dict) else {}
+        return {
+            "points": list(st.of_kind("point")),
+            "lines": list(st.of_kind("line")),
+            "areas": list(st.of_kind("area")),
+            "files": old.get("files") or [],
+            "errors": [],
+            "schemas": self._schemas_of() or (old.get("schemas") or {}),
+            "prj": old.get("prj") or "",
+        }
+
+    def _refresh_edit_view(self, keep_sel=True):
+        if not self.store:
+            return
+        gv = self.gv
+        view = (gv.cx, gv.cy, gv.scale, gv.pan_x, gv.pan_y, gv.yaw, gv.pitch)
+        sel = list(gv.sel_oids)
+        self._shp = self._shp_from_store()
+        self._pmap = {geommod.gid(p): p for p in self._shp["points"] if geommod.gid(p)}
+        gv.set_data(self._shp["points"], self._shp["lines"], self._shp["areas"])
+        (gv.cx, gv.cy, gv.scale, gv.pan_x, gv.pan_y, gv.yaw, gv.pitch) = view
+        gv.set_sel_oids(sel if keep_sel else [], notify=False)
+        self.rebuild_type_bar()
+        self.apply_view_opts()
+        self.fill_geo_tables()
+        self.fill_gstats()
+        self.fill_gsum()
+        gv.invalidate()
+        self._update_edit_status()
 
     def cur_tol(self):
         try:
@@ -1634,7 +2157,10 @@ class App:
         self.tv_gline.delete(*self.tv_gline.get_children())
         for i, ln in enumerate(s["lines"], 1):
             sp = self._pmap.get(str(ln.get("StGlobalID") or "").upper())
-            self.tv_gline.insert("", "end", iid=geommod.gid(ln) or f"L{i}", values=(
+            # iid 用 _oid（唯一、稳定）；回退 GID 或序号，避免重复 GID 撞键
+            self.tv_gline.insert("", "end",
+                                 iid=str(ln.get("_oid") or geommod.gid(ln) or f"L{i}"),
+                                 values=(
                 i, geommod.ptype(ln),
                 f"{geommod.dia(ln):g}" if geommod.dia(ln) else "",
                 geommod.gid(ln)[:8],
@@ -1645,7 +2171,9 @@ class App:
                 f"长{geommod.line_len(ln):.1f}m 埋深{ln.get('StartDeep')}~{ln.get('EndDeep')}"))
         self.tv_gpt.delete(*self.tv_gpt.get_children())
         for i, p in enumerate(s["points"], 1):
-            self.tv_gpt.insert("", "end", iid=geommod.gid(p) or f"P{i}", values=(
+            self.tv_gpt.insert("", "end",
+                               iid=str(p.get("_oid") or geommod.gid(p) or f"P{i}"),
+                               values=(
                 i, geommod.ptype(p), "", geommod.name_of(p),
                 f"{p['_north']:.3f}" if p.get("_north") is not None else "",
                 f"{p['_east']:.3f}" if p.get("_east") is not None else "",
@@ -1965,6 +2493,166 @@ class App:
 
 
 # ══════════════════ 自检 ══════════════════
+class AttrDialog(tk.Toplevel):
+    """要素属性编辑（v3.18）。
+
+    只列 **SHP 里已有的字段**，不允许新增/删除列 —— 这是「库结构零变化」的前提。
+    几何：点可改 东/北/Z；线可改两个端点（中间折点原样保留）；面只读（在 CAD 里改更合适）。
+    """
+
+    def __init__(self, master, store, kind, obj, on_ok):
+        super().__init__(master)
+        self.store, self.kind, self.obj, self.on_ok = store, kind, obj, on_ok
+        self.vars = {}
+        self.gvars = {}
+        nm = {"point": "管线点", "line": "管线段", "area": "井室面"}.get(kind, kind)
+        self.title(f"编辑{nm}")
+        self.transient(master)
+        self.resizable(True, True)
+        self.geometry("600x660")
+        self.grab_set()
+
+        meta = store.files.get(obj.get("_shp") or "") or {}
+        fields = meta.get("fields") or []
+        ttk.Label(self, text=f"{obj.get('_shp', '')}　·　{nm}"
+                            f"　·　{len(fields)} 个字段（只改值，不增删列）",
+                  style="Hint.TLabel").pack(anchor="w", padx=10, pady=(8, 4))
+
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True, padx=10)
+        cv = tk.Canvas(body, highlightthickness=0, width=560, height=310)
+        sb = ttk.Scrollbar(body, orient="vertical", command=cv.yview)
+        cv.configure(yscrollcommand=sb.set)
+        cv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        inner = ttk.Frame(cv)
+        cv.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>",
+                   lambda e: cv.configure(scrollregion=cv.bbox("all")))
+        self.bind("<MouseWheel>",
+                  lambda e: cv.yview_scroll(int(-e.delta / 120), "units"))
+
+        ttk.Label(inner, text="属性字段", style="Tit.TLabel").pack(anchor="w", pady=(2, 4))
+        for f in fields:
+            row = ttk.Frame(inner)
+            row.pack(fill="x", pady=1)
+            ttk.Label(row, text=f.name, width=13, anchor="w",
+                      font=FONT_S).pack(side="left")
+            v = tk.StringVar(value="" if obj.get(f.name) is None else str(obj.get(f.name)))
+            ttk.Entry(row, textvariable=v, font=FONT_S,
+                      width=34).pack(side="left", fill="x", expand=True)
+            ttk.Label(row, text=f"{f.field_type}{f.size}"
+                                + (f".{f.decimal}" if f.decimal else ""),
+                      style="Hint.TLabel", width=8).pack(side="left", padx=4)
+            self.vars[f.name] = (v, str(f.field_type))
+
+        ttk.Separator(inner).pack(fill="x", pady=8)
+        ttk.Label(inner, text="（下方固定区可改几何坐标）",
+                  style="Hint.TLabel").pack(anchor="w", pady=(0, 4))
+
+        # 几何坐标放在滚动区外面，始终可见：改 东/北/Z 是最常用的操作
+        geof = ttk.Frame(self)
+        geof.pack(fill="x", padx=10, pady=(6, 0))
+        ttk.Separator(geof).pack(fill="x", pady=(0, 6))
+        ttk.Label(geof, text="几何（图形坐标，单位 m）",
+                  style="Tit.TLabel").pack(anchor="w", pady=(0, 4))
+        if kind == "point":
+            self._geo_row(geof, "东坐标", obj.get("_east"))
+            self._geo_row(geof, "北坐标", obj.get("_north"))
+            self._geo_row(geof, "Z（管底/地面）", obj.get("_z"))
+        elif kind == "line":
+            g = obj.get("_geom") or []
+            zs = obj.get("_z") or []
+            if len(g) >= 2:
+                self._geo_row(geof, "起点东", g[0][0])
+                self._geo_row(geof, "起点北", g[0][1])
+                self._geo_row(geof, "起点 Z", zs[0] if zs else None)
+                self._geo_row(geof, "终点东", g[-1][0])
+                self._geo_row(geof, "终点北", g[-1][1])
+                self._geo_row(geof, "终点 Z", zs[-1] if len(zs) > 1 else None)
+                ttk.Label(geof, text=f"共 {len(g)} 个折点，只改首尾，中间点原样保留",
+                          style="Hint.TLabel").pack(anchor="w", pady=2)
+        else:
+            ring = obj.get("_ring") or []
+            if ring:
+                ce = sum(p[0] for p in ring) / len(ring)
+                cn = sum(p[1] for p in ring) / len(ring)
+                ttk.Label(geof, text=f"质心（只读）：东 {ce:.3f}  北 {cn:.3f}\n"
+                                     f"顶点 {len(ring)} 个；面几何请在 CAD 里改，"
+                                     f"本工具只改属性。",
+                          style="Hint.TLabel", justify="left").pack(anchor="w")
+
+        btns = ttk.Frame(self)
+        btns.pack(fill="x", padx=10, pady=8)
+        ttk.Button(btns, text="取消", width=8,
+                   command=self.destroy).pack(side="right")
+        ttk.Button(btns, text="应用修改", width=12,
+                   style="Run.TButton",
+                   command=self._ok).pack(side="right", padx=6)
+
+    def _geo_row(self, parent, label, val):
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=1)
+        ttk.Label(row, text=label, width=13, anchor="w",
+                  font=FONT_S).pack(side="left")
+        v = tk.StringVar(value="" if val is None else f"{float(val):.3f}")
+        ttk.Entry(row, textvariable=v, font=FONT_S, width=18).pack(side="left")
+        self.gvars[label] = v
+
+    def _ok(self):
+        fields = {}
+        for name, (v, typ) in self.vars.items():
+            s = v.get().strip()
+            if typ in ("N", "F"):
+                if not s:
+                    fields[name] = None
+                    continue
+                try:
+                    fields[name] = float(s)
+                except ValueError:
+                    messagebox.showerror("数值格式不对",
+                                         f"字段「{name}」需要数字，当前为「{s}」",
+                                         parent=self)
+                    return
+            elif typ == "D":
+                fields[name] = s or None
+            else:
+                fields[name] = s
+        geo = {}
+        try:
+            if self.kind == "point":
+                geo = {"east": float(self.gvars["东坐标"].get()),
+                       "north": float(self.gvars["北坐标"].get())}
+                zs = self.gvars["Z（管底/地面）"].get().strip()
+                geo["z"] = float(zs) if zs else None
+            elif self.kind == "line":
+                g = [tuple(p) for p in (self.obj.get("_geom") or [])]
+                zs = list(self.obj.get("_z") or [])
+                if len(g) >= 2:
+                    g[0] = (float(self.gvars["起点东"].get()),
+                            float(self.gvars["起点北"].get()))
+                    g[-1] = (float(self.gvars["终点东"].get()),
+                             float(self.gvars["终点北"].get()))
+                    while len(zs) < len(g):
+                        zs.append(zs[-1] if zs else 0.0)
+                    zs = [_num_or_zero(z) for z in zs]
+                    zs[0] = _num_or_zero(self.gvars["起点 Z"].get())
+                    zs[-1] = _num_or_zero(self.gvars["终点 Z"].get())
+                    geo = {"geom": g, "z": zs}
+        except (ValueError, KeyError):
+            messagebox.showerror("坐标格式不对", "几何坐标必须是数字", parent=self)
+            return
+        self.on_ok(self.kind, self.obj, fields, geo)
+        self.destroy()
+
+
+def _num_or_zero(s):
+    try:
+        return float(str(s).strip())
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def selftest(path, logfile):
     import datetime
     import tempfile
@@ -2229,6 +2917,58 @@ def selftest(path, logfile):
             ok = False
     except Exception:  # noqa: BLE001
         w(traceback.format_exc())
+        ok = False
+
+    # [12] 数据库直开 + 图形编辑（v3.18）：不跑质检也能装库；改完回写结构不变
+    try:
+        import shutil as _sh
+        import shapefile as _sf
+        from engine import dbedit as _de
+        from engine import dbfind as _df
+        dbs = [d for d in _df.find(path) if d["kind"] in ("shp", "zip")]
+        w(f"[12] 数据库自动发现（含子目录）：{len(dbs)} 个"
+          f"（{', '.join(d['name'] for d in dbs[:3])}）")
+        if not dbs:
+            w("     未发现可显示数据库，跳过编辑测试")
+        else:
+            c = _df.build_ctx(dbs[0], log=lambda *a: None, with_mdb=False)
+            n_p = len(c["shp"]["points"])
+            n_l = len(c["shp"]["lines"])
+            w(f"     免质检装载：点 {n_p} / 线 {n_l} / 面 {len(c['shp']['areas'])}")
+            src = dbs[0]["shp_dir"] or (c["files"] or {}).get("shp_dir")
+            tmp = os.path.join(tempfile.gettempdir(), "_质检自检_编辑")
+            _sh.rmtree(tmp, ignore_errors=True)
+            _sh.copytree(src, tmp)
+            s1 = _de.Store(tmp, log=lambda *a: None)
+            n0 = s1.n_alive()
+            before_t = {fn: m["shapeType"] for fn, m in s1.files.items()}
+            before_f = {fn: [(f.name, str(f.field_type), f.size, f.decimal)
+                             for f in m["fields"]] for fn, m in s1.files.items()}
+            p0 = s1.of_kind("point")[0]
+            s1.update(p0["_oid"], fields={"Note": "自检"},
+                      geo={"east": p0["_east"] + 1.0})
+            s1.duplicate([p0["_oid"]])
+            had_line = bool(s1.of_kind("line"))
+            if had_line:
+                s1.delete([s1.of_kind("line")[0]["_oid"]])
+            r_ = s1.save()
+            s2 = _de.Store(tmp, log=lambda *a: None)
+            after_t = {fn: m["shapeType"] for fn, m in s2.files.items()}
+            after_f = {fn: [(f.name, str(f.field_type), f.size, f.decimal)
+                            for f in m["fields"]] for fn, m in s2.files.items()}
+            same = (after_t == before_t and after_f == before_f)
+            n_expect = n0 + 1 - (1 if had_line else 0)
+            good = r_["ok"] and same and s2.n_alive() == n_expect
+            w(f"     增/改/删 → 写回：{r_['n']} 个要素；"
+              f"shapeType 与字段定义 {'不变' if same else '变了'} "
+              f"{'✓' if good else '✗'}；备份 "
+              f"{os.path.basename(r_.get('backup') or '')}")
+            if not good:
+                w(f"     要素数 {n0} → {s2.n_alive()}（期望 {n_expect}）")
+                ok = False
+            _sh.rmtree(tmp, ignore_errors=True)
+    except Exception:  # noqa: BLE001
+        w("[12] 数据库直开 / 编辑：\n" + traceback.format_exc()[-800:])
         ok = False
     w(f"[结果] {'PASS' if ok else 'FAIL'}  用时 {(datetime.datetime.now() - t0).total_seconds():.1f}s")
     with open(logfile, "w", encoding="utf-8") as f:

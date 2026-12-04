@@ -15,7 +15,8 @@ from . import geom
 
 # ══════════════════════ DXF ══════════════════════
 
-def export_dxf(lines, points, clashes, path):
+def export_dxf(lines, points, clashes, path, areas=None):
+    """R12 DXF。v3.18：areas 可选，把井室面/选中面也画出来（闭合 LINE 环）。"""
     def LAYER(name, color):
         return ["0", "LAYER", "2", name, "70", "0", "62", str(color),
                 "6", "CONTINUOUS"]
@@ -70,6 +71,15 @@ def export_dxf(lines, points, clashes, path):
         nm = geom.name_of(p)
         if nm:
             out += TEXT("标注", e, n + 0.4, 1.0, nm)
+
+    for a in (areas or []):
+        ring = a.get("_ring") or []
+        if len(ring) < 3:
+            continue
+        for i in range(len(ring)):
+            x1, y1 = ring[i]
+            x2, y2 = ring[(i + 1) % len(ring)]
+            out += LINE("井室", x1, y1, x2, y2)
 
     for c in clashes:
         if c["kind"] == "ok":

@@ -39,7 +39,7 @@ PICK_TOL = 13.0           # 拾取容差（像素）
 
 class CanvasView(tk.Frame):
     def __init__(self, master, on_status=None, on_pick=None, on_box=None,
-                 on_box_mode=None, **kw):
+                 on_box_mode=None, on_select=None, on_selbox=None, **kw):
         super().__init__(master, **kw)
         self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0, bd=0, takefocus=1)
         self.canvas.pack(fill="both", expand=True)
@@ -48,6 +48,12 @@ class CanvasView(tk.Frame):
         self.on_pick = on_pick
         self.on_box = on_box
         self.on_box_mode = on_box_mode
+        # v3.18：通用选择（点/线/面）。on_select 收到 [(kind, obj)]，
+        # on_selbox 收到屏幕矩形 → 由界面决定选中并高亮。
+        self.on_select = on_select
+        self.on_selbox = on_selbox
+        self.sel_oids = []           # 当前选中要素的 _oid（多选，保序）
+        self.sel_box_mode = False     # 拖框选要素（与「框选纵断面」区分）
 
         # 原始数据
         self.points = []
@@ -67,6 +73,7 @@ class CanvasView(tk.Frame):
         self._area_xyz = []          # [(e,n,z,ring_id)]
         self._area_n = []
         self._area_t = []            # 井室面类别（与 _area_n 对齐，供按类别过滤）
+        self._area_obj = []          # v3.18：面要素本体（选中/编辑用）
         self._nseg = 0
 
         # 视图
@@ -217,6 +224,7 @@ class CanvasView(tk.Frame):
         self._well_a = wells
 
         area_xyz, area_n, area_t = [], [], []
+        self._area_obj = []
         for a in self.areas:
             ring = a.get("_ring") or []
             if len(ring) < 3:
@@ -228,6 +236,7 @@ class CanvasView(tk.Frame):
                 area_xyz.append((xy[0], xy[1], zz if zz is not None else 0.0))
             area_n.append(len(ring))
             area_t.append(geom.ptype(a))
+            self._area_obj.append(a)
         self._area_xyz = area_xyz
         self._area_n = area_n
         self._area_t = area_t
@@ -321,6 +330,10 @@ class CanvasView(tk.Frame):
         else:
             self._sel_pt = gid_or_pt
             self._sel = None
+        # 同步多选集合（表格点选 → 图形高亮同一套）
+        hit = [ln for ln in self.lines if geom.gid(ln) == gid_or_pt] if kind == "line" \
+            else [p for p in self.points if geom.gid(p) == gid_or_pt]
+        self.sel_oids = [_oid_of(hit[0])] if hit else []
         self.invalidate()
 
     def set_mode(self, mode):
@@ -763,8 +776,8 @@ class CanvasView(tk.Frame):
                     cv.create_text(x, y + r + 4, text=sub, fill="#666",
                                    anchor="n", font=("Microsoft YaHei UI", max(6, fs - 1)))
 
-        # ④ 选中高亮
-        if not lq and (self._sel or self._sel_pt):
+        # ④ 选中高亮（v3.18：多选也走这条，原来只看 _sel/_sel_pt，框选后不亮）
+        if not lq and (self.sel_oids or self._sel or self._sel_pt):
             self._draw_sel(w, h, r=6)
 
         # ⑤ 风险点标记
@@ -800,6 +813,7 @@ class CanvasView(tk.Frame):
         vt = self.visible_types
         proj = self._proj(self._area_xyz)
         cv = self.canvas
+        want = set(self.sel_oids or [])
         k = 0
         for idx, cnt in enumerate(self._area_n):
             ring = [c for p in proj[k:k + cnt] for c in (p[0], p[1])]
@@ -808,7 +822,11 @@ class CanvasView(tk.Frame):
             if vt is not None and t and t not in vt:   # 井室面同样按类别过滤
                 continue
             if len(ring) >= 6:
-                cv.create_polygon(*ring, fill=WELL_FILL, outline=WELL_EDGE, width=1)
+                a = self._area_obj[idx] if idx < len(self._area_obj) else None
+                sel = bool(a) and _oid_of(a) in want
+                cv.create_polygon(*ring, fill=WELL_FILL,
+                                  outline="#f39c12" if sel else WELL_EDGE,
+                                  width=3 if sel else 1)
 
     def _tube_hw(self, dia, L_px):
         """管体屏幕半宽（像素）：按真实管径换算，再夹到可读范围。
@@ -926,6 +944,36 @@ class CanvasView(tk.Frame):
 
     def _draw_sel(self, w, h, r=6):
         cv = self.canvas
+        want = set(self.sel_oids or [])
+        if want:
+            # 线：同一要素的连续段合并成一条折线再描边（比逐段 create_line 快得多）
+            groups = {}
+            keep = self._seg_keep
+            for i, m in enumerate(self._seg_meta):
+                if keep and not keep[i]:
+                    continue
+                k = _oid_of(m[2])
+                if k in want:
+                    groups.setdefault(k, []).extend(
+                        (self._seg_xyz[2 * i], self._seg_xyz[2 * i + 1]))
+            for pts in groups.values():
+                proj = self._proj(pts)
+                flat = [c for p in proj for c in p[:2]]
+                if len(flat) >= 4:
+                    cv.create_line(*flat, fill="#f39c12", width=5)
+            # 点：单选给大圈（一眼看到选中了谁），多选给小圈（几十个点全画大圈会糊成一片）
+            big = len(want) == 1
+            rr = 13 if big else 6
+            for i, ((_c, _s, _g, p), xyz) in enumerate(
+                    zip(self._pt_meta, self._pt_xyz)):
+                if self._pt_keep and not self._pt_keep[i]:
+                    continue
+                if _oid_of(p) in want:
+                    q = self._proj([xyz])[0]
+                    cv.create_oval(q[0] - rr, q[1] - rr, q[0] + rr, q[1] + rr,
+                                   outline="#16a085", width=3 if big else 2)
+            return
+        # 兼容旧路径（只有 gid、没有 _oid 的数据）
         if self._sel:
             keep = self._seg_keep
             idx = [i for i, m in enumerate(self._seg_meta)
@@ -960,12 +1008,16 @@ class CanvasView(tk.Frame):
                                font=("Microsoft YaHei UI", 8))
 
     def _hint(self, w, h):
-        if self.box_mode:
+        if self.sel_box_mode:
+            txt = "框选要素中：按住左键拖矩形 · Ctrl+拖可累加 · Esc 退出（退出后才能平移）"
+        elif self.box_mode:
             txt = "拉框选线中：按住左键拖出矩形 · Esc 退出（退出后才能平移）"
         else:
-            txt = ("左键旋转 · 右键/中键平移 · 滚轮缩放 · 双击/F 全图 · R 复位 · Ctrl+左键拉框选线"
+            txt = ("左键旋转 · 右键/中键平移 · 滚轮缩放 · 双击/F 全图 · R 复位 · "
+                   "点要素选中 · Ctrl+点击累加 · Ctrl+左键拉框"
                    if self.mode == "3d" else
-                   "左键平移 · 滚轮缩放 · 双击/F 全图 · Ctrl+左键拉框选线")
+                   "左键平移 · 滚轮缩放 · 双击/F 全图 · 点要素选中 · "
+                   "Ctrl+点击累加/减选 · Ctrl+左键拉框")
         if self._lq:
             txt = "移动中…"
         elif self.mode == "3d" and self.basemap != "none":
@@ -992,7 +1044,7 @@ class CanvasView(tk.Frame):
                 if self.on_status:
                     self.on_status(f"量距起点：东 {p[0]:.3f}  北 {p[1]:.3f}（再点终点）")
             return
-        if kind == "box" or self.box_mode:
+        if kind == "box" or self.box_mode or self.sel_box_mode:
             self._box_start = (e.x, e.y)
             self.canvas.config(cursor="crosshair")
             return
@@ -1036,11 +1088,21 @@ class CanvasView(tk.Frame):
         if self._box_start:
             x0, y0 = self._box_start
             self._box_start = None
-            self.canvas.config(cursor="")
+            self.canvas.config(cursor="crosshair"
+                               if (self.box_mode or self.sel_box_mode) else "")
             if self._box_id:
                 self.canvas.delete(self._box_id)
                 self._box_id = None
-            if abs(e.x - x0) >= 5 and abs(e.y - y0) >= 5 and self.on_box:
+            small = abs(e.x - x0) < 5 or abs(e.y - y0) < 5
+            if small:
+                # Ctrl+单击（不拖）＝ 累加选择
+                if not self.box_mode:
+                    self._pick(e.x, e.y, additive=bool(e.state & 0x0004))
+                return
+            if self.sel_box_mode and self.on_selbox:
+                self.on_selbox(x0, y0, e.x, e.y, bool(e.state & 0x0004))
+                return
+            if self.on_box:
                 self.on_box(x0, y0, e.x, e.y)
                 if self.box_mode:      # 拉完一次即退出，避免占着左键不能平移
                     self.set_box_mode(False, quiet=True)
@@ -1051,7 +1113,7 @@ class CanvasView(tk.Frame):
         self._drag = None
         self._lq = False
         if not moved:
-            self._pick(e.x, e.y)
+            self._pick(e.x, e.y, additive=bool(e.state & 0x0004))
         self.invalidate(low_quality=False)
 
     def _wheel(self, e):
@@ -1091,7 +1153,7 @@ class CanvasView(tk.Frame):
         self.invalidate(low_quality=True)
         self._settle_later()
 
-    def _pick(self, mx, my):
+    def _pick(self, mx, my, additive=False):
         best, bestd = None, PICK_TOL
         if self.show_points and self._pt_xyz:
             keep_p = self._pt_keep
@@ -1101,7 +1163,7 @@ class CanvasView(tk.Frame):
                     continue
                 d = math.hypot(x - mx, y - my)
                 if d < bestd:
-                    best, bestd = ("point", p, gid), d
+                    best, bestd = ("point", p, _oid_of(p)), d
         if best is None and self._nseg:
             proj = self._proj(self._seg_xyz)
             keep = self._seg_keep
@@ -1112,21 +1174,66 @@ class CanvasView(tk.Frame):
                 b = proj[2 * i + 1]
                 d = _seg_dist((mx, my), a, b)
                 if d < bestd:
-                    best, bestd = ("line", ln, gid), d
+                    best, bestd = ("line", ln, _oid_of(ln)), d
+        # 面（井室/构筑物）：2D 下按「点是否落在环内」判，线优先于面
+        if best is None and self.mode == "2d" and self._area_obj:
+            e, n = self.to_world(mx, my)
+            for a in self._area_obj:
+                ring = a.get("_ring") or []
+                if len(ring) >= 3 and geom.point_in_ring(e, n, ring):
+                    best = ("area", a, _oid_of(a))
+                    break
         if best is None:
+            if additive:
+                return
             self._sel = self._sel_pt = None
+            self.sel_oids = []
             if self.on_pick:
                 self.on_pick(None, None)
+            if self.on_select:
+                self.on_select([])
             self.invalidate()
             return
-        kind, obj, gid = best
-        if kind == "point":
-            self._sel_pt, self._sel = gid, None
+        kind, obj, key = best
+        if additive:
+            if key in self.sel_oids:
+                self.sel_oids.remove(key)
+            else:
+                self.sel_oids.append(key)
         else:
-            self._sel, self._sel_pt = gid, None
+            self.sel_oids = [key]
+        if kind == "point":
+            self._sel_pt, self._sel = geom.gid(obj), None
+        elif kind == "line":
+            self._sel, self._sel_pt = geom.gid(obj), None
+        else:
+            self._sel = self._sel_pt = None
         if self.on_pick:
             self.on_pick(kind, obj)
+        if self.on_select:
+            self.on_select(self.sel_objs())
         self.invalidate()
+
+    # ── 通用多选（v3.18）──────────────────────────────
+    def sel_objs(self):
+        """当前选中的要素 [(kind, obj)]，按数据顺序（点→线→面）。"""
+        want = set(self.sel_oids or [])
+        if not want:
+            return []
+        out = [("point", p) for p in self.points if _oid_of(p) in want]
+        out += [("line", ln) for ln in self.lines if _oid_of(ln) in want]
+        out += [("area", a) for a in self.areas if _oid_of(a) in want]
+        return out
+
+    def set_sel_oids(self, oids, notify=True):
+        self.sel_oids = [o for o in (oids or []) if o]
+        self._sel = self._sel_pt = None
+        if notify and self.on_select:
+            self.on_select(self.sel_objs())
+        self.invalidate()
+
+    def clear_sel(self):
+        self.set_sel_oids([])
 
     def _hover(self, e):
         if self._drag or not self.on_status:
@@ -1161,18 +1268,38 @@ class CanvasView(tk.Frame):
         if self._box_id:
             self.canvas.delete(self._box_id)
             self._box_id = None
-        was = self._box_start is not None or self.box_mode
+        was = (self._box_start is not None or self.box_mode
+               or self.sel_box_mode)
         self._box_start = None
         if self.box_mode:
             self.set_box_mode(False, quiet=True)
+        elif self.sel_box_mode:
+            self.set_sel_box_mode(False, quiet=True)
         else:
             self.canvas.config(cursor="")
         if was and self.on_status:
-            self.on_status("已退出拉框选线，可正常平移/旋转")
+            self.on_status("已退出拉框，可正常平移/旋转")
+
+    def set_sel_box_mode(self, on, quiet=False):
+        """开/关「框选要素」（点/线/面）。与「框选纵断面」互斥。"""
+        self.sel_box_mode = bool(on)
+        if self.sel_box_mode and self.box_mode:
+            self.box_mode = False
+        self._box_start = None
+        if self._box_id:
+            self.canvas.delete(self._box_id)
+            self._box_id = None
+        self.canvas.config(
+            cursor="crosshair" if (self.sel_box_mode or self.box_mode) else "")
+        if not quiet and self.on_status:
+            self.on_status("框选要素：在 2D 平面按住左键拖矩形（点/线/面全选）· Esc 退出"
+                           if self.sel_box_mode else "已退出框选要素")
 
     def set_box_mode(self, on, quiet=False):
         """开/关拉框选线；关闭时恢复光标与平移。"""
         self.box_mode = bool(on)
+        if self.box_mode and self.sel_box_mode:
+            self.sel_box_mode = False
         self._box_start = None
         if self._box_id:
             self.canvas.delete(self._box_id)
@@ -1290,6 +1417,74 @@ class CanvasView(tk.Frame):
                 out.append(ln)
         return out
 
+    def items_in_box(self, x0, y0, x1, y1):
+        """2D 拉框 → 框内或穿框的点、线、面（v3.18 通用框选）。
+
+        与 lines_in_box 的差别：那个只服务「框选纵断面」，这里三类都收，
+        且不吃「按类别显示」以外的过滤（关掉的类别不该被框进来）。
+        """
+        a = self.to_world(min(x0, x1), min(y0, y1))
+        b = self.to_world(max(x0, x1), max(y0, y1))
+        e0, e1 = min(a[0], b[0]), max(a[0], b[0])
+        n0, n1 = min(a[1], b[1]), max(a[1], b[1])
+
+        def inside(p):
+            return e0 <= p[0] <= e1 and n0 <= p[1] <= n1
+
+        def cross_seg(p, q, r, s):
+            d = (q[0] - p[0]) * (s[1] - r[1]) - (q[1] - p[1]) * (s[0] - r[0])
+            if abs(d) < 1e-12:
+                return False
+            t = ((r[0] - p[0]) * (s[1] - r[1]) - (r[1] - p[1]) * (s[0] - r[0])) / d
+            u = ((r[0] - p[0]) * (q[1] - p[1]) - (r[1] - p[1]) * (q[0] - p[0])) / d
+            return 0 <= t <= 1 and 0 <= u <= 1
+
+        corners = [(e0, n0), (e1, n0), (e1, n1), (e0, n1)]
+        vt = self.visible_types
+
+        def ok(o):
+            t = geom.ptype(o)
+            return vt is None or not t or t in vt
+
+        out = []
+        for p in self.points:
+            if ok(p) and inside((p["_east"], p["_north"])):
+                out.append(("point", p))
+        for ln in self.visible_lines():
+            g = geom.geom_of(ln)
+            if any(inside(q) for q in g):
+                out.append(("line", ln))
+                continue
+            hit = False
+            for k in range(len(g) - 1):
+                for m in range(4):
+                    if cross_seg(g[k], g[k + 1], corners[m], corners[(m + 1) % 4]):
+                        hit = True
+                        break
+                if hit:
+                    break
+            if hit:
+                out.append(("line", ln))
+        for ar in self._area_obj:
+            ring = ar.get("_ring") or []
+            if len(ring) < 3 or not ok(ar):
+                continue
+            ce = sum(p[0] for p in ring) / len(ring)
+            cn = sum(p[1] for p in ring) / len(ring)
+            hit = inside((ce, cn)) or any(inside(q) for q in ring)
+            if not hit:
+                for k in range(len(ring)):
+                    for m in range(4):
+                        if cross_seg(ring[k], ring[(k + 1) % len(ring)],
+                                     corners[m], corners[(m + 1) % 4]):
+                            hit = True
+                            break
+                    if hit:
+                        break
+            if hit:
+                out.append(("area", ar))
+        return out
+
     def zoom_to_line(self, ln):
         g = geom.geom_of(ln)
         if not g:
@@ -1326,6 +1521,14 @@ class _Slots:
                     return False
         self.cells.add((cx, cy))
         return True
+
+
+def _oid_of(obj):
+    """要素唯一键：优先编辑层给的 _oid，退回 GID（纯看图时没有 _oid）。"""
+    try:
+        return str(obj.get("_oid") or geom.gid(obj) or "")
+    except AttributeError:
+        return ""
 
 
 def _mix(col, other, k):

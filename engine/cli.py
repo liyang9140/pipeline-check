@@ -400,10 +400,29 @@ def main():
                     help="道路中心线图层关键字（算「管位=距路中」，留空自动找中线/中心线）")
     ap.add_argument("--plan-other", action="store_true",
                     help="平面带里也叠其他类别管线（淡灰 9 号，图层 平面-雨/污-其他-*），"
-                         "默认只画本类")
+                         "用于看与污水/燃气/给水的水平间距")
+    ap.add_argument("--db-list", action="store_true",
+                    help="只列出目录下（含子目录）的 GXGC 数据库后退出，不跑质检")
+    ap.add_argument("--db-info", action="store_true",
+                    help="列出数据库并统计第一个可显示库的点/线/面数")
     ap.add_argument("-v", "--verbose", action="store_true", help="逐页显示识别进度")
     a = ap.parse_args()
 
+    if a.db_list or a.db_info:
+        from . import dbfind
+        dbs = dbfind.find(os.path.abspath(a.path))
+        for i, d in enumerate(dbs, 1):
+            print(f"{i}. [{d['kind']}] {d['name']}  {d['dir']}")
+        if a.db_info:
+            vis = [d for d in dbs if d["kind"] in ("shp", "zip")]
+            if not vis:
+                print("没有可显示的数据库（需要 .shp 或含 .shp 的 .zip）")
+                return 1
+            ctx = dbfind.build_ctx(vis[0], log=print)
+            s = ctx["shp"]
+            print(f"免质检装载：点 {len(s['points'])} / 线 {len(s['lines'])}"
+                  f" / 面 {len(s['areas'])}")
+        return 0
     if a.profile_dxf:
         from . import profile_measured as pmod
         opt = {"h_den": a.profile_hden, "v_den": a.profile_vden,

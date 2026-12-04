@@ -28,6 +28,8 @@ HIDDEN = [
     "engine.wellrec",           # v3.11 窨井调查记录表
     "engine.coord",             # v3.15 坐标换算（高德底图）
     "engine.tilemap",           # v3.15 瓦片下载/合成
+    "engine.dbfind",            # v3.18 数据库目录自动发现
+    "engine.dbedit",            # v3.18 要素编辑 + SHP 无损回写
 ]
 
 EXCLUDE = ["onnxruntime", "numpy", "matplotlib", "scipy", "pandas", "PIL",

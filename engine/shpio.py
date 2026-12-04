@@ -90,6 +90,9 @@ def load(folder, log=print):
                     out["lines"].append(d)
                 elif kind == "area":
                     d["_ring"] = [(p[0], p[1]) for p in shp.points]
+                    # v3.18：面也要 Z（井室顶/底），编辑后回写 POLYGONZ 用
+                    zz = getattr(shp, "z", None) or []
+                    d["_z"] = [_f(z) for z in zz]
                     out["areas"].append(d)
                 else:
                     x, y = shp.points[0][0], shp.points[0][1]
