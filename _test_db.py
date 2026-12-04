@@ -238,6 +238,37 @@ chk("点全删 → 仍有 0 条 POINTZ 与完整字段",
     f"{len(rr)} 条 / {len(rr.fields) - 1} 字段")
 rr.close()
 
+print("\n== 8. 免质检开库的井号回填（v3.18.1）==")
+from engine import geom as _geom  # noqa: E402
+
+REAL = os.path.join(os.path.dirname(os.path.dirname(ROOT)),
+                    "曹治路-提交甲方", "提交甲方")
+if os.path.isdir(REAL):
+    dbs8 = dbfind.find(REAL, log=lambda *a: None)
+    ctx8 = dbfind.build_ctx(dbs8[0], log=lambda *a: None, with_mdb=False)
+    nm8 = ctx8.get("names") or {}
+    pts8 = ctx8["shp"]["points"]
+    chk("免质检开库自动回填井号（全部点）",
+        nm8.get("hit") == nm8.get("total") == len(pts8) == 51,
+        f"{nm8.get('hit')}/{nm8.get('total')}")
+    chk("选的是上级目录的真成果报告，不是库里 0 行的自检报告",
+        nm8.get("report", "").endswith(".doc"), nm8.get("report", ""))
+    names8 = [p.get("_name") for p in pts8]
+    chk("点号是 YS1/WS2 这类井号，不是 GID 短码",
+        "YS1" in names8 and "WS2" in names8
+        and not any(len(str(x)) == 8 and str(x).isupper() for x in names8),
+        str(names8[:5]))
+    chk("视图标注（geom.name_of）走的是井号",
+        _geom.name_of(pts8[0]) == pts8[0]["_name"], _geom.name_of(pts8[0]))
+    # 直接选数据库文件夹 opens 同样能拿到上级报告
+    db8 = dbfind.find(dbs8[0]["dir"], log=lambda *a: None)
+    ctx8b = dbfind.build_ctx(db8[0], log=lambda *a: None, with_mdb=False)
+    chk("直接打开库文件夹也能回填井号",
+        (ctx8b.get("names") or {}).get("hit") == 51,
+        str(ctx8b.get("names")))
+else:
+    print("  - 跳过（本机没有曹治路实测目录）")
+
 print(f"\n通过 {PASS} 项，失败 {FAIL} 项")
 shutil.rmtree(tmp, ignore_errors=True)
 sys.exit(1 if FAIL else 0)

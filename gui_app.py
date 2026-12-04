@@ -1790,8 +1790,13 @@ class App:
             self.nb.select(self.tab_view)
         except tk.TclError:
             pass
-        self.var_status.set(
-            f"数据库已打开：{ctx['name']}（2D 可点选/框选，编辑后点「保存到数据库」）")
+        nm = ctx.get("names") or {}
+        tip = f"数据库已打开：{ctx['name']}（2D 可点选/框选，编辑后点「保存到数据库」）"
+        if nm.get("total"):
+            tip += f" · 井号 {nm.get('hit', 0)}/{nm['total']}"
+            if nm.get("hit", 0) < nm["total"]:
+                tip += "（未匹配的点暂显示 GID 短码）"
+        self.var_status.set(tip)
         self._update_edit_status()
 
     # ── 选择 ──
@@ -2935,6 +2940,16 @@ def selftest(path, logfile):
             n_p = len(c["shp"]["points"])
             n_l = len(c["shp"]["lines"])
             w(f"     免质检装载：点 {n_p} / 线 {n_l} / 面 {len(c['shp']['areas'])}")
+            nm = c.get("names") or {}
+            if nm.get("total"):
+                w(f"     井号回填：{nm.get('hit', 0)}/{nm['total']}"
+                  f"（{nm.get('report') or '未找到成果报告'}）")
+                if nm.get("hit", 0) < nm["total"]:
+                    w("     注意：未匹配点会显示 GID 短码")
+            named = [p for p in c["shp"]["points"]
+                     if str(p.get("_name") or "").strip()]
+            if n_p and not named:
+                w("     图上点号来源：无成果表，显示 GID 短码（非井号）")
             src = dbs[0]["shp_dir"] or (c["files"] or {}).get("shp_dir")
             tmp = os.path.join(tempfile.gettempdir(), "_质检自检_编辑")
             _sh.rmtree(tmp, ignore_errors=True)
