@@ -150,7 +150,3 @@ def summary(recs):
     }
 
 
-def fingerprint(recs):
-    """点号+坐标集合的指纹，用于识别两个项目是否共用同一份原始记录"""
-    keys = sorted(f"{r['name']}|{round(r['north'],3)}|{round(r['east'],3)}" for r in recs)
-    return hash(tuple(keys)), len(keys)

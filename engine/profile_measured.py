@@ -563,6 +563,353 @@ def _chain_dn(nodes, survey, options):
     return sum(vals) / len(vals) if vals else 0.6
 
 
+class _Sheet:
+    """一份纵断面图的绘图环境：比例、字高、井筒尺寸、平面带参数，只算一次。"""
+
+    def __init__(self, doc, kind, opt, log, dn):
+        self.doc = doc
+        self.kind = kind
+        self.opt = opt
+        self.log = log
+        h_den = float(opt.get("h_den", 1000.0)) or 1000.0
+        v_den = float(opt.get("v_den", 100.0)) or 100.0
+        self.h_den, self.v_den = h_den, v_den
+        self.hs = U_PER_M / h_den            # 横向：每米里程 → 图形单位
+        self.vs = U_PER_M / v_den            # 纵向：每米高程 → 图形单位
+        self.vexag = self.vs / self.hs       # = h_den / v_den
+        self.node_w = float(opt.get("node_w", 1.2))
+        self.node_h = float(opt.get("node_h", 1.0))
+        self.cap = float(opt.get("node_cap", 0.5))
+        self.text_h = float(opt.get("text_h", 2.5))
+        self.grid_step = float(opt.get("grid_step", 20.0))
+        self.grid_h = float(opt.get("grid_h_step", 1.0)) or 1.0
+        self.dn = dn
+
+        # ── 平面带参数（v3.16）──
+        self.want_plan = bool(opt.get("plan", True))
+        self.plan_w = float(opt.get("plan_width", 20.0) or 20.0)
+        if self.plan_w < 4.0:
+            self.plan_w = 4.0
+        self.plan_h = self.plan_w * self.hs        # 带宽在图上的高度（真比例）
+        # 字高：标注条已挪到带外，不再受带宽挤字；按纵断面字高的 0.5 倍、
+        # 且不超过带宽的 0.13 倍（带宽给很大时字也不至于大到压住管线）
+        self.plan_pt = float(opt.get("plan_text_h", 0.0) or 0.0) or min(
+            self.text_h * 0.5, self.plan_h * 0.13)
+        self.plan_strip = planview.strip_h(self.plan_pt)   # 带下四行标注条高度
+        self.plan_pad = self.plan_strip + self.plan_pt * 1.9   # 标注条 + 转折角小字，带下留白
+        self.plan_gap = self.text_h * 6.0          # 带宽上沿到纵断图底（放竖排桩号）
+        self.design = opt.get("_plan_design")      # 已读好的设计平面图元（原样全量）
+        self.road = opt.get("_plan_road")          # 道路中心线折线（算「管位」用）
+        self.want_other = bool(opt.get("plan_other", False))   # 平面带是否叠其他类别管线
+        if self.want_plan and self.design is None and str(opt.get("plan_design") or "").strip():
+            # 直接调 export_measured 时自己读一遍（走 run/export_all 时已预读）
+            dp = str(opt.get("plan_design")).strip().strip('"')
+            if os.path.isfile(dp):
+                _log(log, f"  设计平面叠底：{os.path.basename(dp)}")
+                self.design = planview.read_design(dp, log=log)
+                self.road = planview.center_curves(self.design, opt.get("plan_center_layer"))
+            else:
+                _log(log, f"  设计平面 DXF 不存在，跳过叠底：{dp}")
+
+    def L(self, part):
+        return f"纵断面-{self.kind}-{part}"
+
+
+class _Chain:
+    """一条连续段（链）的绘图坐标系：里程→x、高程→y，以及带边 / 留白。"""
+
+    def __init__(self, sh, ch, ybase, zlo, zhi, plan_y):
+        self.sh = sh
+        self.ch = ch
+        self.nodes = ch["nodes"]
+        self.ybase = ybase
+        self.zlo, self.zhi = zlo, zhi
+        self.sta_max = ch["sta_end"] or 0.0
+        self.plan_y = plan_y
+        self.band_lo = plan_y - sh.plan_h / 2.0        # 平面带下沿
+        self.band_hi = plan_y + sh.plan_h / 2.0        # 平面带上沿
+        self.x_lo = -10.0 * sh.hs
+        # 右留白：出平面时多留一点——带下标注条里最后一两座井常常挤在桩号末端，
+        # 让位后标注还要再往右拖一段，留窄了就得整条丢掉（v3.16）
+        self.x_hi = self.X(self.sta_max) + (20.0 * sh.hs if sh.want_plan else 10.0 * sh.hs)
+
+    def X(self, sta):
+        return sta * self.sh.hs
+
+    def Y(self, v):
+        return self.ybase + (v or 0.0) * self.sh.vs
+
+
+def _layout_rows(chains, sh):
+    """每条链的高程范围（含管顶）→ 自下而上排图的行基准，避免段间重叠。"""
+    rows, ycursor = [], 0.0
+    for ch in chains:
+        es = []
+        for n in ch["nodes"]:
+            if n["ground"] is not None:
+                es.append(n["ground"])
+            if n["bottom"] is not None:
+                es.append(n["bottom"])
+                es.append(n["bottom"] + (n.get("dn_next") or sh.dn))
+        if not es:
+            es = [0.0]
+        lo, hi = min(es), max(es)
+        # 由下往上排：平面带在最下，其上留出桩号行，再往上才是纵断面
+        floor = ycursor + (sh.plan_pad + sh.plan_h + sh.plan_gap if sh.want_plan else 0.0)
+        ybase = floor - lo * sh.vs
+        plan_y = ycursor + sh.plan_pad + sh.plan_h / 2.0 if sh.want_plan else 0.0
+        rows.append((ybase, lo, hi, plan_y))
+        ycursor = ybase + hi * sh.vs + 9.0 * sh.vs     # 段间距 ≈ 9 m 高程当量
+    return rows
+
+
+def _well_boxes(cc):
+    """井筒几何先算一遍：网格、井壁、管段都要按它让位。"""
+    sh = cc.sh
+    box = {}
+    for n in cc.nodes:
+        if n["bottom"] is None:
+            continue
+        xc = cc.X(n["sta"])
+        yb = cc.Y(n["bottom"])
+        yt = (cc.Y(n["ground"]) if n["ground"] is not None
+              else yb + sh.node_h * sh.vs)
+        y1, y2 = min(yb, yt) - sh.cap, max(yb, yt) + sh.cap
+        dseg = n.get("dn_next") or sh.dn
+        # 管顶在断面上的 y（管道穿越井筒的那一段），井壁在此让开
+        box[(round(n["sta"], 3), round(n["bottom"], 3))] = (
+            xc, yb, yt, y1, y2, yb, yb + dseg * sh.vs)
+    return box
+
+
+def _plan_names(cc):
+    """井号文字层级预排：竖网格顶端要越过最高的那层井号，先算好。"""
+    sh = cc.sh
+    name_plan = {}             # id(n) -> (row, left, 文字宽)
+    row_end = [-1e9] * 4       # 各层右边界，用于多层错开避让
+    for n in cc.nodes:
+        if n["bottom"] is None:
+            continue
+        w_nm = _tw(n["name"] or "-", sh.text_h)
+        left = cc.X(n["sta"]) + sh.text_h * 0.34
+        row = None
+        for r in range(len(row_end)):
+            if left >= row_end[r] + sh.text_h * 0.6:
+                row = r
+                break
+        if row is None:
+            row = min(range(len(row_end)), key=lambda r: row_end[r])
+        row_end[row] = left + w_nm
+        name_plan[id(n)] = (row, left, w_nm)
+    row_max = max((v[0] for v in name_plan.values()), default=0)
+    return name_plan, row_max
+
+
+def _draw_axes(cc, name_plan, row_max):
+    """① 横向网格 + 左侧高程注记；② 竖网格（每井一根）+ 整桩网格与竖排桩号。"""
+    sh = cc.sh
+    doc, L = sh.doc, sh.L
+    X, Y = cc.X, cc.Y
+    text_h = sh.text_h
+    grid_step, grid_h = sh.grid_step, sh.grid_h
+    x_lo, x_hi = cc.x_lo, cc.x_hi
+    nodes = cc.nodes
+    zlo, zhi = cc.zlo, cc.zhi
+    band_lo, band_hi = cc.band_lo, cc.band_hi
+    want_plan = sh.want_plan
+    sta_max = cc.sta_max
+
+    # ① 横向网格：按高程等间距（默认 1 m）横贯全段 + 左侧高程注记
+    #    自「不低于管底的第一根整米线」起：往下画就会伸进平面带与桩号区
+    #    （v3.16 出平纵断面后尤其明显）
+    e0 = math.ceil(zlo / grid_h - 1e-9) * grid_h
+    e1 = math.ceil(zhi / grid_h) * grid_h
+    ev = e0
+    while ev <= e1 + 1e-6:
+        gy = Y(ev)
+        doc.line(L("横网格"), x_lo, gy, x_hi, gy)
+        doc.text(L("横网格"), x_lo - text_h * 1.9, gy - text_h * 0.34,
+                 text_h * 0.7, f"{ev:.0f}")
+        ev += grid_h
+
+    # ② 竖向网格：每口雨污水节点一根，自图底贯通至图顶、纵向穿过井筒，
+    #    与横向网格交织成断面网格（v3.13：上版在井筒处断开，看着像没有纵网格）。
+    #    单独占「竖网格」图层，可整层关掉。
+    #    v3.16：出平纵断面时，网格一直贯到平面带底边，井位上下对齐一目了然。
+    #    v3.16：带下是标注条，网格止于带底，免得竖线穿字。
+    g_lo = band_lo if want_plan else (Y(zlo) - text_h * 1.2)
+    g_hi = Y(zhi) + text_h * (1.2 + 1.45 * row_max)   # 图顶，压过最高一层井号
+    well_gx = set()
+    for n in nodes:
+        gx = X(n["sta"])
+        well_gx.add(round(gx, 3))
+        doc.line(L("竖网格"), gx, g_lo, gx, g_hi)
+
+    # 整桩竖网格：更淡的次级网格，与井位竖线重合时不重复画；
+    # 桩号文字竖排（旋转 90°）：出平面时放在平面带与纵断面之间的空档里
+    # （两边共用同一排桩号，正好咬合），不出平面时放在图底下方（v3.13）
+    s = 0.0
+    while s <= sta_max + 1e-6:
+        gx = X(s)
+        if round(gx, 3) not in well_gx:
+            doc.line(L("整桩网格"), gx, g_lo, gx, g_hi)
+        txt = _fmt_sta(s)
+        h_s = text_h * 0.55
+        w_s = _tw(txt, h_s)            # 竖排后占的是 y 方向长度
+        y_sta = (band_hi + text_h * 0.45 if want_plan
+                 else g_lo - text_h * 0.55 - w_s)
+        doc.text(L("标注"), gx + h_s * 0.32, y_sta, h_s, txt, rot=90)
+        s += grid_step
+
+
+def _draw_pipes(cc):
+    """③ 地面线；④ 管底线 + 管顶线（止于井壁外沿，井内不画管）。"""
+    sh = cc.sh
+    doc, L = sh.doc, sh.L
+    X, Y = cc.X, cc.Y
+    text_h, node_w, vs, dn = sh.text_h, sh.node_w, sh.vs, sh.dn
+    nodes = cc.nodes
+
+    # ③ 地面线（成果库 GroundH）
+    gpts = [n for n in nodes if n["ground"] is not None]
+    for a, b in zip(gpts, gpts[1:]):
+        doc.line(L("地面线"), X(a["sta"]), Y(a["ground"]),
+                 X(b["sta"]), Y(b["ground"]))
+
+    # ④ 管底线 + 管顶线：只画两井之间的管段，止于井壁外沿——
+    #    井筒内部（节点）不再画管道线，井里干净、不留穿越的线头（v3.13）
+    bs = [n for n in nodes if n["bottom"] is not None]
+    hw = node_w / 2.0
+    for a, b in zip(bs, bs[1:]):
+        dseg = a.get("dn_next") or dn
+        xa, xb = X(a["sta"]), X(b["sta"])
+        if xb - xa <= 2 * hw + 1e-9:            # 两井贴太近，没有管段可画
+            continue
+        x0, x1 = xa + hw, xb - hw
+        t0 = (x0 - xa) / (xb - xa)
+        t1 = (x1 - xa) / (xb - xa)
+        b0 = a["bottom"] + (b["bottom"] - a["bottom"]) * t0
+        b1 = a["bottom"] + (b["bottom"] - a["bottom"]) * t1
+        doc.line(L("管底"), x0, Y(b0), x1, Y(b1))
+        doc.line(L("管顶"), x0, Y(b0) + dseg * vs, x1, Y(b1) + dseg * vs)
+
+
+def _draw_wells(cc, box, name_plan):
+    """⑤ 井筒（管底贯通至地面、上下出头）+ 井号引线 + 井底/埋深两行小字。"""
+    sh = cc.sh
+    doc, L = sh.doc, sh.L
+    X, Y = cc.X, cc.Y
+    text_h, node_w, cap, vs = sh.text_h, sh.node_w, sh.cap, sh.vs
+    nodes = cc.nodes
+
+    # ⑤ 井节点：井筒自管底贯通至地面，上下出头，四边成完整矩形框
+    #    （v3.13：管道线不再进井，井壁无需开口，井筒就是干净的框）
+    sub_end = [-1e9] * 4      # 井筒下方「底/埋」各层右边界
+    for n in nodes:
+        if n["bottom"] is None:
+            continue
+        xc, yb, yt, y1, y2, p_lo, p_hi = box[(round(n["sta"], 3),
+                                              round(n["bottom"], 3))]
+        hw = node_w / 2.0
+        doc.line(L("井节点"), xc - hw, y1, xc - hw, y2)
+        doc.line(L("井节点"), xc + hw, y1, xc + hw, y2)
+        doc.line(L("井节点"), xc - hw, y1, xc + hw, y1)
+        doc.line(L("井节点"), xc - hw, y2, xc + hw, y2)
+        # 井号在筒顶上方：引线 + 文字，确保不压井筒、不被竖网格划断。
+        # 相邻井距离过近时逐层上移（最多 4 层），引线跟着延长（v3.10.3）
+        # 井号靠竖网格右侧起笔（左端离开中线），竖线就不会从字心穿过去；
+        # 引线由井筒顶斜拉到文字左下角（v3.13 纵网格贯通后新增）
+        nm = n["name"] or "-"
+        row, left, _w = name_plan[id(n)]
+        ytxt = y2 + cap + text_h * 0.15 + row * text_h * 1.45
+        doc.line(L("标注"), xc, y2, left - text_h * 0.12, ytxt - text_h * 0.16)
+        doc.text(L("标注"), left, ytxt, text_h, nm)
+        # 井筒下方「底 x.xxx / 埋 x.xx」两行：密集段同样分层往下让，
+        # 否则 5~8 m 的小间距会糊成一团（v3.12）
+        sub_h = text_h * 0.62
+        t_bot = f"底{n['bottom']:.3f}"
+        t_bur = (f"埋{n['ground'] - n['bottom']:.2f}"
+                 if n["ground"] is not None else "")
+        sub_w = max(_tw(t_bot, sub_h), _tw(t_bur, sub_h))
+        sub_left = xc + text_h * 0.34          # 同样避开中线的竖网格
+        sub_row = None
+        for r in range(len(sub_end)):
+            if sub_left >= sub_end[r] + text_h * 0.3:
+                sub_row = r
+                break
+        if sub_row is None:
+            sub_row = min(range(len(sub_end)), key=lambda r: sub_end[r])
+        sub_end[sub_row] = sub_left + sub_w
+        ysub = y1 - text_h * 1.15 - sub_row * sub_h * 2.35
+        doc.text(L("标注"), sub_left, ysub, sub_h, t_bot)
+        if t_bur:
+            doc.text(L("标注"), sub_left, ysub - sub_h * 1.15, sub_h, t_bur)
+
+
+def _draw_dn_labels(cc):
+    """⑥ 段中标注：两井正中间标一次管径（短段往上错层）。"""
+    sh = cc.sh
+    doc, L = sh.doc, sh.L
+    X, Y = cc.X, cc.Y
+    text_h, dn, vs = sh.text_h, sh.dn, sh.vs
+    nodes = cc.nodes
+
+    # ⑥ 段中标注：两井正中间标一次管径（管顶上方，不压管线）；段太短放不下
+    #    时抬到第二行，保证「两井之间只有一个 DN」（v3.12）
+    dn_h = text_h * 0.55
+    dn_end = [-1e9] * 3        # 管径标注 3 行，右边界；短段挨着时往上错层
+    seen_x = set()
+    bs = [n for n in nodes if n["bottom"] is not None]
+    for a, b in zip(bs, bs[1:]):
+        Lseg = b["sta"] - a["sta"]
+        if Lseg <= 0:
+            continue
+        dseg = a.get("dn_next") or dn
+        txt_dn = f"DN{int(round(dseg * 1000))}"
+        xm = X((a["sta"] + b["sta"]) / 2.0)
+        key = round(xm, 2)
+        if key in seen_x:
+            continue
+        seen_x.add(key)
+        ym = (Y(a["bottom"]) + Y(b["bottom"])) / 2.0 + dseg * vs
+        w_dn = _tw(txt_dn, dn_h)
+        r = None
+        for i in range(len(dn_end)):
+            if xm - w_dn / 2.0 >= dn_end[i] + dn_h * 0.5:
+                r = i
+                break
+        if r is None:
+            r = min(range(len(dn_end)), key=lambda i: dn_end[i])
+        dn_end[r] = xm + w_dn / 2.0
+        _ctext(doc, L("标注"), xm, ym + text_h * (0.35 + r * 1.15), dn_h, txt_dn)
+
+
+def _draw_title(cc, axis, row_max):
+    """⑦ 段标题（井号多层时整体抬高，避免压住编号）。"""
+    sh = cc.sh
+    doc, L = sh.doc, sh.L
+    text_h = sh.text_h
+    kind = sh.kind
+    h_den, v_den, vexag = sh.h_den, sh.v_den, sh.vexag
+    dn, want_plan, plan_w = sh.dn, sh.want_plan, sh.plan_w
+    nodes = cc.nodes
+    zhi = cc.zhi
+
+    dns = [n.get("dn_next") for n in nodes if n.get("dn_next")]
+    dn_txt = (f"DN{int(min(dns) * 1000)}~{int(max(dns) * 1000)}" if dns
+              else f"DN{int(dn * 1000)}")
+    brg = ""
+    if axis is not None:
+        az_, sect_ = axis.bearing()
+        brg = f"  走向{sect_}{az_:.0f}°"
+    doc.text(L("标题"), cc.x_lo,
+             cc.Y(zhi) + text_h * (4.7 + row_max * 1.45), text_h * 1.35,
+             f"{kind}主管{'平纵断面' if want_plan else '纵断面'}  "
+             f"1:{int(h_den)}/{int(v_den)}  夸张{int(round(vexag))}×  {dn_txt}  "
+             f"{len(nodes)}座{brg}"
+             + (f"  平面带宽{plan_w:g}m" if want_plan else ""))
+
+
 def export_measured(data, survey, path, kind, options=None, log=print):
     """把某类（雨水/污水）的全部连续段绘制到一份 DXF。
 
@@ -574,76 +921,26 @@ def export_measured(data, survey, path, kind, options=None, log=print):
     平纵断面（v3.16）：options["plan"] 为真时，每段纵断面下方再加一条
     **沿里程展开的平面带**（见 planview）：同一里程同一条竖网格上下贯通，
     井位严格对齐；带宽、字高、设计平面叠底均可选。
+
+    v3.19：绘图步骤拆成 _draw_axes / _draw_pipes / _draw_wells / _draw_dn_labels
+    / _draw_title（每段的 ①~⑦，按原顺序调用），本函数只做参数准备、排版、
+    平面带与日志汇总；输出与原版逐字节一致。
     """
     opt = options or {}
-    h_den = float(opt.get("h_den", 1000.0)) or 1000.0
-    v_den = float(opt.get("v_den", 100.0)) or 100.0
-    hs = U_PER_M / h_den            # 横向：每米里程 → 图形单位
-    vs = U_PER_M / v_den            # 纵向：每米高程 → 图形单位
-    vexag = vs / hs                 # = h_den / v_den
-    node_w = float(opt.get("node_w", 1.2))
-    node_h = float(opt.get("node_h", 1.0))
-    cap = float(opt.get("node_cap", 0.5))
-    text_h = float(opt.get("text_h", 2.5))
-    grid_step = float(opt.get("grid_step", 20.0))
-    grid_h = float(opt.get("grid_h_step", 1.0)) or 1.0
     dn = float(opt.get("default_dn", 0.0)) or _chain_dn(
         [n for c in data.get(kind, []) for n in c["nodes"]], survey, opt)
 
-    # ── 平面带参数（v3.16）──
-    want_plan = bool(opt.get("plan", True))
-    plan_w = float(opt.get("plan_width", 20.0) or 20.0)
-    if plan_w < 4.0:
-        plan_w = 4.0
-    plan_h = plan_w * hs                       # 带宽在图上的高度（真比例）
-    # 字高：标注条已挪到带外，不再受带宽挤字；按纵断面字高的 0.5 倍、
-    # 且不超过带宽的 0.13 倍（带宽给很大时字也不至于大到压住管线）
-    plan_pt = float(opt.get("plan_text_h", 0.0) or 0.0) or min(
-        text_h * 0.5, plan_h * 0.13)
-    plan_strip = planview.strip_h(plan_pt)     # 带下四行标注条高度
-    plan_pad = plan_strip + plan_pt * 1.9      # 标注条 + 转折角小字，带下留白
-    plan_gap = text_h * 6.0                    # 带宽上沿到纵断图底（放竖排桩号）
-    design = opt.get("_plan_design")           # 已读好的设计平面图元（原样全量）
-    road = opt.get("_plan_road")               # 道路中心线折线（算「管位」用）
-    want_other = bool(opt.get("plan_other", False))   # 平面带是否叠其他类别管线
-    if want_plan and design is None and str(opt.get("plan_design") or "").strip():
-        # 直接调 export_measured 时自己读一遍（走 run/export_all 时已预读）
-        dp = str(opt.get("plan_design")).strip().strip('"')
-        if os.path.isfile(dp):
-            _log(log, f"  设计平面叠底：{os.path.basename(dp)}")
-            design = planview.read_design(dp, log=log)
-            road = planview.center_curves(design, opt.get("plan_center_layer"))
-        else:
-            _log(log, f"  设计平面 DXF 不存在，跳过叠底：{dp}")
-
     doc = dxfexp._Doc()
-    for part, color in _LAYERS.items():
-        doc.add_layer(f"纵断面-{kind}-{part}", color)
-    L = lambda part: f"纵断面-{kind}-{part}"  # noqa: E731
+    sh = _Sheet(doc, kind, opt, log, dn)
 
     chains = data.get(kind, [])
     if not chains:
         raise ValueError(f"{kind}主管走向为空，无法导出")
 
-    # 先算每条链的高程范围（含管顶），决定行偏移，避免段间重叠
-    rows, ycursor = [], 0.0
-    for ch in chains:
-        es = []
-        for n in ch["nodes"]:
-            if n["ground"] is not None:
-                es.append(n["ground"])
-            if n["bottom"] is not None:
-                es.append(n["bottom"])
-                es.append(n["bottom"] + (n.get("dn_next") or dn))
-        if not es:
-            es = [0.0]
-        lo, hi = min(es), max(es)
-        # 由下往上排：平面带在最下，其上留出桩号行，再往上才是纵断面
-        floor = ycursor + (plan_pad + plan_h + plan_gap if want_plan else 0.0)
-        ybase = floor - lo * vs
-        plan_y = ycursor + plan_pad + plan_h / 2.0 if want_plan else 0.0
-        rows.append((ybase, lo, hi, plan_y))
-        ycursor = ybase + hi * vs + 9.0 * vs     # 段间距 ≈ 9 m 高程当量
+    for part, color in _LAYERS.items():
+        doc.add_layer(f"纵断面-{kind}-{part}", color)
+
+    rows = _layout_rows(chains, sh)
 
     total_nodes = 0
     total_plan = 0
@@ -654,209 +951,25 @@ def export_measured(data, survey, path, kind, options=None, log=print):
     plan_dover = 0
     plan_opipes = 0
     for ch, (ybase, zlo, zhi, plan_y) in zip(chains, rows):
-        nodes = ch["nodes"]
-        total_nodes += len(nodes)
-        X = lambda s: s * hs                                  # noqa: E731
-        Y = lambda v: ybase + (v or 0) * vs                    # noqa: E731
-        sta_max = ch["sta_end"] or 0.0
-        # 右留白：出平面时多留一点——带下标注条里最后一两座井常常挤在桩号末端，
-        # 让位后标注还要再往右拖一段，留窄了就得整条丢掉（v3.16）
-        x_lo, x_hi = -10.0 * hs, X(sta_max) + (20.0 * hs if want_plan else 10.0 * hs)
-        band_lo = plan_y - plan_h / 2.0                        # 平面带下沿
-        band_hi = plan_y + plan_h / 2.0                        # 平面带上沿
+        cc = _Chain(sh, ch, ybase, zlo, zhi, plan_y)
+        total_nodes += len(cc.nodes)
 
-        # 井筒几何先算一遍：网格、井壁、管段都要按它让位
-        box = {}
-        for n in nodes:
-            if n["bottom"] is None:
-                continue
-            xc = X(n["sta"])
-            yb = Y(n["bottom"])
-            yt = (Y(n["ground"]) if n["ground"] is not None
-                  else yb + node_h * vs)
-            y1, y2 = min(yb, yt) - cap, max(yb, yt) + cap
-            dseg = n.get("dn_next") or dn
-            # 管顶在断面上的 y（管道穿越井筒的那一段），井壁在此让开
-            box[(round(n["sta"], 3), round(n["bottom"], 3))] = (
-                xc, yb, yt, y1, y2, yb, yb + dseg * vs)
-
-        # ⓪ 井号文字层级预排：竖网格顶端要越过最高的那层井号，先算好
-        name_plan = {}             # id(n) -> (row, left, 文字宽)
-        row_end = [-1e9] * 4       # 各层右边界，用于多层错开避让
-        for n in nodes:
-            if n["bottom"] is None:
-                continue
-            w_nm = _tw(n["name"] or "-", text_h)
-            left = X(n["sta"]) + text_h * 0.34
-            row = None
-            for r in range(len(row_end)):
-                if left >= row_end[r] + text_h * 0.6:
-                    row = r
-                    break
-            if row is None:
-                row = min(range(len(row_end)), key=lambda r: row_end[r])
-            row_end[row] = left + w_nm
-            name_plan[id(n)] = (row, left, w_nm)
-        row_max = max((v[0] for v in name_plan.values()), default=0)
-
-        # ① 横向网格：按高程等间距（默认 1 m）横贯全段 + 左侧高程注记
-        #    自「不低于管底的第一根整米线」起：往下画就会伸进平面带与桩号区
-        #    （v3.16 出平纵断面后尤其明显）
-        e0 = math.ceil(zlo / grid_h - 1e-9) * grid_h
-        e1 = math.ceil(zhi / grid_h) * grid_h
-        ev = e0
-        while ev <= e1 + 1e-6:
-            gy = Y(ev)
-            doc.line(L("横网格"), x_lo, gy, x_hi, gy)
-            doc.text(L("横网格"), x_lo - text_h * 1.9, gy - text_h * 0.34,
-                     text_h * 0.7, f"{ev:.0f}")
-            ev += grid_h
-
-        # ② 竖向网格：每口雨污水节点一根，自图底贯通至图顶、纵向穿过井筒，
-        #    与横向网格交织成断面网格（v3.13：上版在井筒处断开，看着像没有纵网格）。
-        #    单独占「竖网格」图层，可整层关掉。
-        #    v3.16：出平纵断面时，网格一直贯到平面带底边，井位上下对齐一目了然。
-        #    v3.16：带下是标注条，网格止于带底，免得竖线穿字。
-        g_lo = band_lo if want_plan else (Y(zlo) - text_h * 1.2)
-        g_hi = Y(zhi) + text_h * (1.2 + 1.45 * row_max)   # 图顶，压过最高一层井号
-        well_gx = set()
-        for n in nodes:
-            gx = X(n["sta"])
-            well_gx.add(round(gx, 3))
-            doc.line(L("竖网格"), gx, g_lo, gx, g_hi)
-
-        # 整桩竖网格：更淡的次级网格，与井位竖线重合时不重复画；
-        # 桩号文字竖排（旋转 90°）：出平面时放在平面带与纵断面之间的空档里
-        # （两边共用同一排桩号，正好咬合），不出平面时放在图底下方（v3.13）
-        s = 0.0
-        while s <= sta_max + 1e-6:
-            gx = X(s)
-            if round(gx, 3) not in well_gx:
-                doc.line(L("整桩网格"), gx, g_lo, gx, g_hi)
-            txt = _fmt_sta(s)
-            h_s = text_h * 0.55
-            w_s = _tw(txt, h_s)            # 竖排后占的是 y 方向长度
-            y_sta = (band_hi + text_h * 0.45 if want_plan
-                     else g_lo - text_h * 0.55 - w_s)
-            doc.text(L("标注"), gx + h_s * 0.32, y_sta, h_s, txt, rot=90)
-            s += grid_step
-
-        # ③ 地面线（成果库 GroundH）
-        gpts = [n for n in nodes if n["ground"] is not None]
-        for a, b in zip(gpts, gpts[1:]):
-            doc.line(L("地面线"), X(a["sta"]), Y(a["ground"]),
-                     X(b["sta"]), Y(b["ground"]))
-
-        # ④ 管底线 + 管顶线：只画两井之间的管段，止于井壁外沿——
-        #    井筒内部（节点）不再画管道线，井里干净、不留穿越的线头（v3.13）
-        bs = [n for n in nodes if n["bottom"] is not None]
-        hw = node_w / 2.0
-        for a, b in zip(bs, bs[1:]):
-            dseg = a.get("dn_next") or dn
-            xa, xb = X(a["sta"]), X(b["sta"])
-            if xb - xa <= 2 * hw + 1e-9:            # 两井贴太近，没有管段可画
-                continue
-            x0, x1 = xa + hw, xb - hw
-            t0 = (x0 - xa) / (xb - xa)
-            t1 = (x1 - xa) / (xb - xa)
-            b0 = a["bottom"] + (b["bottom"] - a["bottom"]) * t0
-            b1 = a["bottom"] + (b["bottom"] - a["bottom"]) * t1
-            doc.line(L("管底"), x0, Y(b0), x1, Y(b1))
-            doc.line(L("管顶"), x0, Y(b0) + dseg * vs, x1, Y(b1) + dseg * vs)
-
-        # ⑤ 井节点：井筒自管底贯通至地面，上下出头，四边成完整矩形框
-        #    （v3.13：管道线不再进井，井壁无需开口，井筒就是干净的框）
-        sub_end = [-1e9] * 4      # 井筒下方「底/埋」各层右边界
-        for n in nodes:
-            if n["bottom"] is None:
-                continue
-            xc, yb, yt, y1, y2, p_lo, p_hi = box[(round(n["sta"], 3),
-                                                  round(n["bottom"], 3))]
-            hw = node_w / 2.0
-            doc.line(L("井节点"), xc - hw, y1, xc - hw, y2)
-            doc.line(L("井节点"), xc + hw, y1, xc + hw, y2)
-            doc.line(L("井节点"), xc - hw, y1, xc + hw, y1)
-            doc.line(L("井节点"), xc - hw, y2, xc + hw, y2)
-            # 井号在筒顶上方：引线 + 文字，确保不压井筒、不被竖网格划断。
-            # 相邻井距离过近时逐层上移（最多 4 层），引线跟着延长（v3.10.3）
-            # 井号靠竖网格右侧起笔（左端离开中线），竖线就不会从字心穿过去；
-            # 引线由井筒顶斜拉到文字左下角（v3.13 纵网格贯通后新增）
-            nm = n["name"] or "-"
-            row, left, _w = name_plan[id(n)]
-            ytxt = y2 + cap + text_h * 0.15 + row * text_h * 1.45
-            doc.line(L("标注"), xc, y2, left - text_h * 0.12, ytxt - text_h * 0.16)
-            doc.text(L("标注"), left, ytxt, text_h, nm)
-            # 井筒下方「底 x.xxx / 埋 x.xx」两行：密集段同样分层往下让，
-            # 否则 5~8 m 的小间距会糊成一团（v3.12）
-            sub_h = text_h * 0.62
-            t_bot = f"底{n['bottom']:.3f}"
-            t_bur = (f"埋{n['ground'] - n['bottom']:.2f}"
-                     if n["ground"] is not None else "")
-            sub_w = max(_tw(t_bot, sub_h), _tw(t_bur, sub_h))
-            sub_left = xc + text_h * 0.34          # 同样避开中线的竖网格
-            sub_row = None
-            for r in range(len(sub_end)):
-                if sub_left >= sub_end[r] + text_h * 0.3:
-                    sub_row = r
-                    break
-            if sub_row is None:
-                sub_row = min(range(len(sub_end)), key=lambda r: sub_end[r])
-            sub_end[sub_row] = sub_left + sub_w
-            ysub = y1 - text_h * 1.15 - sub_row * sub_h * 2.35
-            doc.text(L("标注"), sub_left, ysub, sub_h, t_bot)
-            if t_bur:
-                doc.text(L("标注"), sub_left, ysub - sub_h * 1.15, sub_h, t_bur)
-
-        # ⑥ 段中标注：两井正中间标一次管径（管顶上方，不压管线）；段太短放不下
-        #    时抬到第二行，保证「两井之间只有一个 DN」（v3.12）
-        dn_h = text_h * 0.55
-        dn_end = [-1e9] * 3        # 管径标注 3 行，右边界；短段挨着时往上错层
-        seen_x = set()
-        for a, b in zip(bs, bs[1:]):
-            Lseg = b["sta"] - a["sta"]
-            if Lseg <= 0:
-                continue
-            dseg = a.get("dn_next") or dn
-            txt_dn = f"DN{int(round(dseg * 1000))}"
-            xm = X((a["sta"] + b["sta"]) / 2.0)
-            key = round(xm, 2)
-            if key in seen_x:
-                continue
-            seen_x.add(key)
-            ym = (Y(a["bottom"]) + Y(b["bottom"])) / 2.0 + dseg * vs
-            w_dn = _tw(txt_dn, dn_h)
-            r = None
-            for i in range(len(dn_end)):
-                if xm - w_dn / 2.0 >= dn_end[i] + dn_h * 0.5:
-                    r = i
-                    break
-            if r is None:
-                r = min(range(len(dn_end)), key=lambda i: dn_end[i])
-            dn_end[r] = xm + w_dn / 2.0
-            _ctext(doc, L("标注"), xm, ym + text_h * (0.35 + r * 1.15), dn_h, txt_dn)
-
-        # ⑦ 段标题（井号用了多层时整体抬高，避免压住编号）
-        axis = planview.Axis(nodes) if want_plan else None
-        dns = [n.get("dn_next") for n in nodes if n.get("dn_next")]
-        dn_txt = (f"DN{int(min(dns) * 1000)}~{int(max(dns) * 1000)}" if dns
-                  else f"DN{int(dn * 1000)}")
-        brg = ""
-        if axis is not None:
-            az_, sect_ = axis.bearing()
-            brg = f"  走向{sect_}{az_:.0f}°"
-        doc.text(L("标题"), x_lo,
-                 Y(zhi) + text_h * (4.7 + row_max * 1.45), text_h * 1.35,
-                 f"{kind}主管{'平纵断面' if want_plan else '纵断面'}  "
-                 f"1:{int(h_den)}/{int(v_den)}  夸张{int(round(vexag))}×  {dn_txt}  "
-                 f"{len(nodes)}座{brg}"
-                 + (f"  平面带宽{plan_w:g}m" if want_plan else ""))
+        box = _well_boxes(cc)
+        name_plan, row_max = _plan_names(cc)
+        _draw_axes(cc, name_plan, row_max)
+        _draw_pipes(cc)
+        _draw_wells(cc, box, name_plan)
+        _draw_dn_labels(cc)
+        axis = planview.Axis(cc.nodes) if sh.want_plan else None
+        _draw_title(cc, axis, row_max)
 
         # ⑧ 平面带（v3.16）：与纵断面同一里程刻度，井位上下对齐
-        if want_plan:
+        if sh.want_plan:
             st = planview.draw(
-                doc, kind, axis, nodes, survey, plan_y, hs, plan_w / 2.0,
-                plan_pt, x_lo, x_hi, design=design, road=road, log=log,
-                other=want_other)
+                doc, kind, axis, cc.nodes, survey, plan_y, sh.hs,
+                sh.plan_w / 2.0, sh.plan_pt, cc.x_lo, cc.x_hi,
+                design=sh.design, road=sh.road, log=log,
+                other=sh.want_other)
             total_plan += st["wells"]
             plan_skip += st["skip"]
             plan_lead += st["lead"]
@@ -865,15 +978,15 @@ def export_measured(data, survey, path, kind, options=None, log=print):
             plan_dover += st["dover"]
             plan_opipes += st["opipes"]
             # 带宽左侧竖排小字，标明这一条是平面（带身 + 标注条整体居中标）
-            doc.text(L("标注"), x_lo - plan_pt * 1.4,
-                     band_lo - plan_strip * 0.62, plan_pt * 0.8, "平面图", rot=90)
+            doc.text(sh.L("标注"), cc.x_lo - sh.plan_pt * 1.4,
+                     cc.band_lo - sh.plan_strip * 0.62, sh.plan_pt * 0.8, "平面图", rot=90)
 
     path = _write_or_rename(doc, path, log)
-    _log(log, f"  {kind}{'平纵断面' if want_plan else '纵断面'}导出："
+    _log(log, f"  {kind}{'平纵断面' if sh.want_plan else '纵断面'}导出："
               f"{len(chains)} 段 / {total_nodes} 井 → {os.path.basename(path)}")
-    if want_plan:
-        _log(log, f"    平面带：带宽 {plan_w:g} m（两侧各 {plan_w / 2:g} m）、"
-                  f"字高 {plan_pt:.2f}、共 {total_plan} 井标注"
+    if sh.want_plan:
+        _log(log, f"    平面带：带宽 {sh.plan_w:g} m（两侧各 {sh.plan_w / 2:g} m）、"
+                  f"字高 {sh.plan_pt:.2f}、共 {total_plan} 井标注"
                   + (f"（{plan_lead} 口井密让位加引线）" if plan_lead else "")
                   + (f"（{plan_skip} 口井过密未标）" if plan_skip else ""))
         if plan_opipes:
@@ -884,10 +997,10 @@ def export_measured(data, survey, path, kind, options=None, log=print):
                       + (f"，{plan_dover} 条挤在一起已原位保留" if plan_dover else "")
                       + (f"，{plan_dout} 条在带宽/里程外" if plan_dout else ""))
     return {"kind": kind, "chains": len(chains), "nodes": total_nodes,
-            "path": path, "dn": dn, "vexag": vexag,
-            "scale": f"1:{int(h_den)} / 1:{int(v_den)}",
-            "unit_h": hs, "unit_v": vs,
-            "plan": want_plan, "plan_wells": total_plan, "plan_width": plan_w,
+            "path": path, "dn": dn, "vexag": sh.vexag,
+            "scale": f"1:{int(sh.h_den)} / 1:{int(sh.v_den)}",
+            "unit_h": sh.hs, "unit_v": sh.vs,
+            "plan": sh.want_plan, "plan_wells": total_plan, "plan_width": sh.plan_w,
             "plan_skip": plan_skip, "plan_lead": plan_lead,
             "plan_dtext": plan_dtext, "plan_dout": plan_dout,
             "plan_dover": plan_dover, "plan_other": plan_opipes}

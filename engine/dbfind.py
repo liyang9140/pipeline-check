@@ -20,7 +20,7 @@ import os
 import time
 import zipfile
 
-from . import datasource, shpio
+from . import ctxbuild, shpio
 
 _SKIP = {"build", "dist", "__pycache__", ".git", ".venv", "venv", "node_modules",
          "site-packages", "build3", "build4", "build5", "build6",
@@ -258,15 +258,8 @@ def build_ctx(db, log=print, with_mdb=True):
     files["zip_files"] = list(db.get("zips") or [])
     files["mdb"] = db.get("mdb")
     log(f"装载数据库：{db.get('name')}（{db.get('kind')}）")
-    shp_dir, mdb = datasource.prepare(
-        db["dir"], files if with_mdb else dict(files), log)
-    if not with_mdb:
-        mdb = {}
-    shp = shpio.load(shp_dir, log) if shp_dir else \
-        {"points": [], "lines": [], "areas": [], "files": [], "errors": []}
-    if mdb:
-        datasource.enrich(shp, mdb, log)
-    flow = datasource.flow_analysis(shp, log)
+    shp_dir, mdb, shp, flow = ctxbuild.load_layers(
+        db["dir"], files, log, with_mdb=with_mdb)
     # 井号不在 SHP 里；只开库也要按报告成果表回填，否则图上标的是 GID 短码
     names = attach_report_names(
         {"dir": db["dir"], "db": db, "shp": shp}, log=log)

@@ -643,23 +643,6 @@ def chain_tracks(lines):
     return tracks
 
 
-def group_tracks(lines, sort_by_len=True):
-    """按管线类别分组后各自串接，避免不同类别被误串成一条路径。
-
-    返回 [[(line, rev), ...], ...]，默认按路径总长降序（最长的一条排第一，
-    多页签时用户第一眼看到的就是主干）。
-    """
-    by_type = {}
-    for ln in lines:
-        by_type.setdefault(ptype(ln) or "?", []).append(ln)
-    tracks = []
-    for _t, group in by_type.items():
-        tracks.extend(chain_tracks(group))
-    if sort_by_len:
-        tracks.sort(key=lambda tr: -sum(line_len(ln) for ln, _r in tr))
-    return tracks
-
-
 # ───────────────────── 整条管线追踪（兼容旧接口） ─────────────────────
 
 def trace_chain(lines, seed, same_type=True, same_dia=False, max_turn_deg=100.0,

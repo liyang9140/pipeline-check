@@ -99,11 +99,6 @@ def find_params_file(name="默认参数.json"):
     return None
 
 
-def save_params(params, path):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(params, f, ensure_ascii=False, indent=2)
-
-
 # ────────────────────────── ① 高斯投影反算 ──────────────────────────
 def _tm_inverse(E, N, P):
     """横轴墨卡托反算（Snyder 式，误差 < 1 mm 量级）。→ (lon_deg, lat_deg)"""

@@ -15,10 +15,10 @@ def _f(v, d=None):
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from engine import (docs, ocr as ocrmod, rep as repmod, rules, rtki,
-                        scan, shpio, rpt, datasource)
+                        scan, rpt, ctxbuild)
 else:
     from . import (docs, ocr as ocrmod, rep as repmod, rules, rtki,
-                   scan, shpio, rpt, datasource)
+                   scan, rpt, ctxbuild)
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -68,41 +68,39 @@ def _scan_inventory(files, opt, logf):
 
 
 def build_ctx(project_dir, report_pdf, licences, all_rtk=None, all_checks=None,
-              ocr_opt=None):
+              ocr_opt=None, logf=None):
+    # v3.19：日志改为显式传参（logf），不再要求调用方替换模块级 cli.log —— 
+    # 那样两个线程同时跑会互相覆盖日志回调（质检 + GNSS 专项）。
+    logf = logf or log
     opt = dict(DEFAULT_OCR)
     if ocr_opt:
         opt.update(ocr_opt)
     files = scan.classify(project_dir)
     name = os.path.basename(project_dir)
-    log(f"  资料扫描：报告 {'✓' if files['report'] else '✗'}；"
+    logf(f"  资料扫描：报告 {'✓' if files['report'] else '✗'}；"
         f"检查记录 {len(files['check_records'])}；检查报告 {len(files['check_report'])}；"
         f"证书 {len(files['certs'])}；原始记录 {len(files['raw_obs'])}；"
         f"GNSS控制 {len(files.get('gnss_control', []))}；SHP {len(files['shp_files'])}")
 
     ostatus = ocrmod.status()
     enable_ocr = bool(opt["enabled"] and ostatus["available"])
-    log(f"  扫描件识别：{'启用（%s）' % ostatus['lang'] if enable_ocr else '未启用 — ' + str(ostatus['message'])}")
+    logf(f"  扫描件识别：{'启用（%s）' % ostatus['lang'] if enable_ocr else '未启用 — ' + str(ostatus['message'])}")
 
     rep = None
     if files["report"]:
         rep = repmod.parse(files["report"])
         pg = f"{rep['pages']} 页" if rep.get("pages") else "Word 版"
-        log(f"  报告解析：{pg}；汇总表 {len(rep['summary_rows'])} 行；"
+        logf(f"  报告解析：{pg}；汇总表 {len(rep['summary_rows'])} 行；"
             f"要素表 {len(rep['factor_rows'])} 行；成果表 {len(rep['result_rows'])} 行")
         if rep.get("project_name") and len(rep["project_name"]) > len(name):
             name = rep["project_name"]
 
-    # v3.5：入库数据可能是散落 SHP、ZIP 内 SHP，或仅 MDB；并回填 MDB 点号
-    shp_dir, mdb = datasource.prepare(project_dir, files, log)
-    shp = shpio.load(shp_dir, log) if shp_dir else \
-        {"points": [], "lines": [], "areas": [], "files": [], "errors": []}
-    datasource.enrich(shp, mdb, log)
-    if not any((p.get("Name") or "").strip() for p in shp["points"]):
-        # 无 MDB（散装 SHP 无点号字段）时用成果表按坐标匹配回填
-        datasource.enrich_from_result_table(shp, (rep or {}).get("result_rows") or [], log)
-    flow = datasource.flow_analysis(shp, log)
+    # v3.5：入库数据可能是散落 SHP、ZIP 内 SHP，或仅 MDB；并回填 MDB 点号。
+    # v3.19：装载步骤抽到 ctxbuild，和免质检开库（dbfind）共用同一口径。
+    shp_dir, mdb, shp, flow = ctxbuild.load_layers(
+        project_dir, files, logf, result_rows=(rep or {}).get("result_rows") or [])
     src = "散落SHP" if files["shp_dir"] else ("ZIP解压" if shp_dir else "无SHP")
-    log(f"  入库数据（{src}）：点 {len(shp['points'])}；线 {len(shp['lines'])}；"
+    logf(f"  入库数据（{src}）：点 {len(shp['points'])}；线 {len(shp['lines'])}；"
         f"面 {len(shp['areas'])}；点号 {flow['n_named']} 个；"
         f"MDB {len(mdb)} 表")
 
@@ -125,14 +123,14 @@ def build_ctx(project_dir, report_pdf, licences, all_rtk=None, all_checks=None,
         try:
             gnss["ctrl"].append(gnssmod.check_control(p, gcfg))
         except Exception as e:  # noqa: BLE001
-            log(f"  [GNSS 控制数据检查失败] {os.path.basename(p)}: {e}")
+            logf(f"  [GNSS 控制数据检查失败] {os.path.basename(p)}: {e}")
             gnss["ctrl"].append({"path": p, "items": [], "summary": {"n_bad": 1}, "error": str(e)})
     if gnss["rtk"]["summary"]["n_checks"]:
-        log(f"  GNSS 重抽：{gnss['rtk']['summary']['n_checks']} 组，"
+        logf(f"  GNSS 重抽：{gnss['rtk']['summary']['n_checks']} 组，"
             f"最大较差 {gnss['rtk']['summary']['max_d_mm']:.1f} mm；"
             f"超 20 点未检区间 {gnss['rtk']['summary']['n_bad_span']} 处")
     for c in gnss["ctrl"]:
-        log(f"  GNSS 控制数据：{os.path.basename(c.get('path', ''))} "
+        logf(f"  GNSS 控制数据：{os.path.basename(c.get('path', ''))} "
             f"{c.get('summary', {}).get('n_pts', 0)} 点 / 问题 {c.get('summary', {}).get('n_bad', 0)} 项")
 
     checks = [docs.parse_check_record(p, ocr_max=opt["check_pages"] if enable_ocr else 0)
@@ -145,7 +143,7 @@ def build_ctx(project_dir, report_pdf, licences, all_rtk=None, all_checks=None,
     for p in files["certs"]:
         if enable_ocr:
             r = ocrmod.pdf_text(p, max_pages=opt["cert_pages"], dpi=opt["dpi"], allow_ocr=True,
-                                progress=log if opt.get("verbose") else None)
+                                progress=logf if opt.get("verbose") else None)
             cert_text[p] = r["text"]
             fld = ocrmod.extract_cert_fields(r["text"])
             fld["_file"] = os.path.basename(p)
@@ -155,15 +153,15 @@ def build_ctx(project_dir, report_pdf, licences, all_rtk=None, all_checks=None,
             cert_meta[p] = {"ocr_pages": len(r["ocr_pages"]), "cached": r["cached"],
                             "scan_pages": r["scan_pages"], "chars": len(r["text"])}
             if r["ocr_pages"]:
-                log(f"    证书识别：{os.path.basename(p)} OCR {len(r['ocr_pages'])} 页，"
+                logf(f"    证书识别：{os.path.basename(p)} OCR {len(r['ocr_pages'])} 页，"
                     f"{len(r['text'])} 字{'（缓存）' if r['cached'] else ''}")
         else:
             cert_text[p] = scan.pdf_text(p, 6)
 
-    inv = _scan_inventory(files, opt, log)
+    inv = _scan_inventory(files, opt, logf)
     n_scan_doc = sum(len(x["scan_pages"]) for x in inv)
     if inv:
-        log(f"  扫描件：{len(inv)} 个文件 / {n_scan_doc} 页"
+        logf(f"  扫描件：{len(inv)} 个文件 / {n_scan_doc} 页"
             + ("（已识别）" if enable_ocr else "（未识别，仅登记）"))
 
     cdates = []
@@ -219,9 +217,9 @@ def build_ctx(project_dir, report_pdf, licences, all_rtk=None, all_checks=None,
         "all_checks": all_checks or [],
         "base": os.path.basename,
     }
-    log(f"  原始记录：{s['n']} 条 / {s['unique']} 点号 / {s['n_days']} 个观测日"
+    logf(f"  原始记录：{s['n']} 条 / {s['unique']} 点号 / {s['n_days']} 个观测日"
         f"（{s['dates'][0]}~{s['dates'][1]}）" if s["n"] else "  原始记录：未解析到")
-    log(f"  检查记录：{len(checks)} 份；评分 {[c['scores'] for c in checks]}；"
+    logf(f"  检查记录：{len(checks)} 份；评分 {[c['scores'] for c in checks]}；"
         f"证书有效期 {cdates or '未识别'}")
     return ctx
 
@@ -229,14 +227,15 @@ def build_ctx(project_dir, report_pdf, licences, all_rtk=None, all_checks=None,
 LAST_RESULTS = []
 
 
-def run(root, out_dir=None, ocr_opt=None):
+def run(root, out_dir=None, ocr_opt=None, logf=None):
+    logf = logf or log
     global LAST_RESULTS
     LAST_RESULTS = []
     projects = scan.find_projects(root)
     if not projects:
-        log(f"在 {root} 下未发现含成果报告的项目文件夹")
+        logf(f"在 {root} 下未发现含成果报告的项目文件夹")
         return []
-    log(f"发现 {len(projects)} 个项目")
+    logf(f"发现 {len(projects)} 个项目")
 
     # 根目录下的规划许可证等公共凭证
     licences = []
@@ -248,8 +247,8 @@ def run(root, out_dir=None, ocr_opt=None):
                 try:
                     licences.append(docs.parse_licence(os.path.join(dirpath, f)))
                 except Exception as e:  # noqa: BLE001
-                    log(f"  [许可证解析失败] {f}: {e}")
-    log(f"许可证：{[L['no'] for L in licences]}")
+                    logf(f"  [许可证解析失败] {f}: {e}")
+    logf(f"许可证：{[L['no'] for L in licences]}")
 
     # 先建一遍 RTK 指纹与检查记录指纹（用于跨项目比对）
     rtk_fp, chk_fp = [], []
@@ -268,11 +267,11 @@ def run(root, out_dir=None, ocr_opt=None):
 
     results = []
     for d, r in projects:
-        log(f"══ 审核：{os.path.basename(d)} ══")
-        ctx = build_ctx(d, r, licences, rtk_fp, chk_fp, ocr_opt)
-        findings = rules.check_all(ctx, log)
+        logf(f"══ 审核：{os.path.basename(d)} ══")
+        ctx = build_ctx(d, r, licences, rtk_fp, chk_fp, ocr_opt, logf=logf)
+        findings = rules.check_all(ctx, logf)
         results.append((ctx, findings))
-        log(f"  结果：{ {k: sum(1 for f in findings if f['level'] == k) for k in ('A', 'B', 'C', 'OK', 'MANUAL')} }")
+        logf(f"  结果：{ {k: sum(1 for f in findings if f['level'] == k) for k in ('A', 'B', 'C', 'OK', 'MANUAL')} }")
 
     LAST_RESULTS = results
 
@@ -282,10 +281,10 @@ def run(root, out_dir=None, ocr_opt=None):
     for ctx, findings in results:
         p = rpt.write_project(ctx, findings, out_dir)
         files_out.append(p)
-        log(f"  → {p}")
+        logf(f"  → {p}")
     p = rpt.write_summary([(c, f) for c, f in results], out_dir)
     files_out.append(p)
-    log(f"  → {p}")
+    logf(f"  → {p}")
 
     # v3.6：问题图层 DXF —— 五类空间问题分层 + 拉线注记，CAD 里一眼定位
     if (ocr_opt or {}).get("dxf", True):
@@ -297,10 +296,10 @@ def run(root, out_dir=None, ocr_opt=None):
         for ctx, findings in results:
             try:
                 p = dxfmod.default_path(ctx["dir"], out_dir)
-                dxfmod.export_problem_layers(ctx["shp"], ctx["flow"], p, text_h=texth, log=log)
+                dxfmod.export_problem_layers(ctx["shp"], ctx["flow"], p, text_h=texth, logf=logf)
                 files_out.append(p)
             except Exception as e:  # noqa: BLE001
-                log(f"  [DXF 导出失败] {os.path.basename(ctx['dir'])}: {e}")
+                logf(f"  [DXF 导出失败] {os.path.basename(ctx['dir'])}: {e}")
 
     # MDB / 窨井调查记录表（v3.11）
     if (ocr_opt or {}).get("mdb") or (ocr_opt or {}).get("wells"):
@@ -322,17 +321,17 @@ def run(root, out_dir=None, ocr_opt=None):
                 try:
                     p = os.path.join(ctx["dir"], safe + ".mdb")
                     mdbmod.export_mdb(shp["lines"], shp["points"],
-                                      shp.get("areas") or [], p, project=meta, log=log)
+                                      shp.get("areas") or [], p, project=meta, logf=logf)
                     files_out.append(p)
                 except Exception as e:  # noqa: BLE001
-                    log(f"  [MDB 导出失败] {os.path.basename(ctx['dir'])}: {e}")
+                    logf(f"  [MDB 导出失败] {os.path.basename(ctx['dir'])}: {e}")
             if (ocr_opt or {}).get("wells"):
                 try:
                     p = os.path.join(ctx["dir"], "窨井调查记录表.xlsx")
-                    wellmod.export(shp["lines"], shp["points"], p, log=log)
+                    wellmod.export(shp["lines"], shp["points"], p, logf=logf)
                     files_out.append(p)
                 except Exception as e:  # noqa: BLE001
-                    log(f"  [窨井表导出失败] {os.path.basename(ctx['dir'])}: {e}")
+                    logf(f"  [窨井表导出失败] {os.path.basename(ctx['dir'])}: {e}")
 
     # Word 版（失败不影响 HTML 结果）
     if (ocr_opt or {}).get("word", True):
@@ -344,9 +343,9 @@ def run(root, out_dir=None, ocr_opt=None):
             for ctx, findings in results:
                 files_out.append(wordmod.write_project(ctx, findings, out_dir))
             files_out.append(wordmod.write_summary(results, out_dir))
-            log(f"  → Word：{sum(1 for f in files_out if f.lower().endswith('.docx'))} 个文件")
+            logf(f"  → Word：{sum(1 for f in files_out if f.lower().endswith('.docx'))} 个文件")
         except Exception as e:  # noqa: BLE001
-            log(f"  [Word 导出失败] {e}")
+            logf(f"  [Word 导出失败] {e}")
     return files_out
 
 

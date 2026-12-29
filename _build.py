@@ -30,6 +30,7 @@ HIDDEN = [
     "engine.tilemap",           # v3.15 瓦片下载/合成
     "engine.dbfind",            # v3.18 数据库目录自动发现
     "engine.dbedit",            # v3.18 要素编辑 + SHP 无损回写
+    "engine.ctxbuild",          # v3.19 入库图层公共装载
 ]
 
 EXCLUDE = ["onnxruntime", "numpy", "matplotlib", "scipy", "pandas", "PIL",

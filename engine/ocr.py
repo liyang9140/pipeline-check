@@ -306,12 +306,6 @@ def pdf_text(path, max_pages=None, dpi=300, allow_ocr=True, progress=None,
     return info
 
 
-def text_any(path, max_pages=4, dpi=300, allow_ocr=True, progress=None):
-    """只要文本的便捷封装（供原有 docs 解析复用）。"""
-    return pdf_text(path, max_pages=max_pages, dpi=dpi, allow_ocr=allow_ocr,
-                    progress=progress)["text"]
-
-
 # ── 关键字段抽取（扫描件） ──────────────────────────────────────────────
 BRANDS = ("徕卡", "Leica", "华测", "中海达", "南方", "司南", "天宝", "Trimble",
           "合众思壮", "华星", "北斗", "Topcon", "拓普康", "索佳")

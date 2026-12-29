@@ -117,6 +117,8 @@ class CanvasView(tk.Frame):
         self._map_polling = False
         self._map_gen_at = 0.0
         self._map_tile_n = 0
+        self._proj_cache = {}        # v3.19：投影结果缓存 tag -> (视图签名, 源列表, 结果)
+        self._prep_seq = 0           # _prep 每跑一次 +1，几何变了投影缓存自然失效
         self._settle_job = None
 
         # 按类别显示：None=全部；否则只显示集合内的类别（如 {"YS","WS"}）
@@ -180,6 +182,7 @@ class CanvasView(tk.Frame):
 
     def _prep(self):
         """打平成渲染数组（只做一次）。"""
+        self._prep_seq += 1
         seg_xyz, seg_meta, seg_dia = [], [], []
         for ln in self.lines:
             g = geom.geom_of(ln)
@@ -355,10 +358,27 @@ class CanvasView(tk.Frame):
         self.fit()
 
     # ══════════════════ 投影 ══════════════════
-    def _proj(self, pts):
-        """[(e,n,z)] → [(sx, sy, depth)]。2D 走无高程的快速分支。"""
+    def _proj_sig(self):
+        """投影缓存签名：几何代数 + 全部视图参数 + 画布尺寸。"""
+        return (self._prep_seq, self.mode, self.yaw, self.pitch, self.scale,
+                self.pan_x, self.pan_y, self.exag, self.cx, self.cy, self.cz,
+                self.canvas.winfo_width(), self.canvas.winfo_height())
+
+    def _proj(self, pts, tag=None):
+        """[(e,n,z)] → [(sx, sy, depth)]。2D 走无高程的快速分支。
+
+        v3.19：传 tag 时按 (视图签名, 列表对象) 缓存。一次重绘里 _draw 算过的
+        点/线/面投影，紧接着的 _pick / _hover / 框选直接复用，不再每个鼠标事件
+        重投影一遍全量几何；视图或输入数据一变（签名不同）即失效。
+        """
         w = self.canvas.winfo_width()
         h = self.canvas.winfo_height()
+        sig = None
+        if tag is not None:
+            sig = self._proj_sig()
+            hit = self._proj_cache.get(tag)
+            if hit is not None and hit[0] == sig and hit[1] is pts:
+                return hit[2]
         if w < 2 or h < 2:
             return [(0.0, 0.0, 0.0)] * len(pts)
         s = self.scale
@@ -373,6 +393,8 @@ class CanvasView(tk.Frame):
                 de = e - cx
                 dn = n - cy
                 ap((hw + (de * ca - dn * sa) * s, hh - (de * sa + dn * ca) * s, 0.0))
+            if tag is not None:
+                self._proj_cache[tag] = (sig, pts, out)
             return out
         cp, sp = math.cos(self.pitch), math.sin(self.pitch)
         ex = self.exag
@@ -388,6 +410,8 @@ class CanvasView(tk.Frame):
             # 早期写成 (un*sp - uz*cp) 会让标高轴整体翻转——埋深最大的倒虹管反被画到
             # 最高处，看起来「过河管悬在空中」。此处不可再改回减号。
             ap((hw + ue * s, hh - (un * sp + uz * cp) * s, un * cp - uz * sp))
+        if tag is not None:
+            self._proj_cache[tag] = (sig, pts, out)
         return out
 
     def _visible_bbox(self):
@@ -709,7 +733,7 @@ class CanvasView(tk.Frame):
             self._draw_well_bodies()
 
         # ① 管线：3D 画成有壁厚的管体（管径→像素宽度），2D/拖拽期仍画细线
-        proj = self._proj(self._seg_xyz)
+        proj = self._proj(self._seg_xyz, "seg")
         lw = max(1, min(6, int(s * 0.3)))
         if lq:
             lw = 1
@@ -750,7 +774,7 @@ class CanvasView(tk.Frame):
         # ③ 管线点 + 井室立线
         if self.show_points and not lq:
             r = max(2.0, min(8.0, s * 0.25))
-            pproj = self._proj(self._pt_xyz)
+            pproj = self._proj(self._pt_xyz, "pt")
             keep_p = self._pt_keep
             used = _Slots(self.label_gap)      # 标签防重叠（缩到再小也保证有标注）
             for i, ((col, solid, gid, _p), (x, y, _d), lab, sub) in enumerate(zip(
@@ -811,7 +835,7 @@ class CanvasView(tk.Frame):
 
     def _draw_areas(self):
         vt = self.visible_types
-        proj = self._proj(self._area_xyz)
+        proj = self._proj(self._area_xyz, "area")
         cv = self.canvas
         want = set(self.sel_oids or [])
         k = 0
@@ -1158,14 +1182,14 @@ class CanvasView(tk.Frame):
         if self.show_points and self._pt_xyz:
             keep_p = self._pt_keep
             for i, ((col, solid, gid, p), (x, y, _d)) in enumerate(
-                    zip(self._pt_meta, self._proj(self._pt_xyz))):
+                    zip(self._pt_meta, self._proj(self._pt_xyz, "pt"))):
                 if keep_p and not keep_p[i]:
                     continue
                 d = math.hypot(x - mx, y - my)
                 if d < bestd:
                     best, bestd = ("point", p, _oid_of(p)), d
         if best is None and self._nseg:
-            proj = self._proj(self._seg_xyz)
+            proj = self._proj(self._seg_xyz, "seg")
             keep = self._seg_keep
             for i, (_c, gid, ln) in enumerate(self._seg_meta):
                 if keep and not keep[i]:
@@ -1390,14 +1414,6 @@ class CanvasView(tk.Frame):
         def inside(p):
             return e0 <= p[0] <= e1 and n0 <= p[1] <= n1
 
-        def cross_seg(p, q, r, s):
-            d = (q[0] - p[0]) * (s[1] - r[1]) - (q[1] - p[1]) * (s[0] - r[0])
-            if abs(d) < 1e-12:
-                return False
-            t = ((r[0] - p[0]) * (s[1] - r[1]) - (r[1] - p[1]) * (s[0] - r[0])) / d
-            u = ((r[0] - p[0]) * (q[1] - p[1]) - (r[1] - p[1]) * (q[0] - p[0])) / d
-            return 0 <= t <= 1 and 0 <= u <= 1
-
         corners = [(e0, n0), (e1, n0), (e1, n1), (e0, n1)]
         out = []
         for ln in self.visible_lines():
@@ -1408,7 +1424,7 @@ class CanvasView(tk.Frame):
             hit = False
             for k in range(len(g) - 1):
                 for m in range(4):
-                    if cross_seg(g[k], g[k + 1], corners[m], corners[(m + 1) % 4]):
+                    if _cross_seg(g[k], g[k + 1], corners[m], corners[(m + 1) % 4]):
                         hit = True
                         break
                 if hit:
@@ -1431,14 +1447,6 @@ class CanvasView(tk.Frame):
         def inside(p):
             return e0 <= p[0] <= e1 and n0 <= p[1] <= n1
 
-        def cross_seg(p, q, r, s):
-            d = (q[0] - p[0]) * (s[1] - r[1]) - (q[1] - p[1]) * (s[0] - r[0])
-            if abs(d) < 1e-12:
-                return False
-            t = ((r[0] - p[0]) * (s[1] - r[1]) - (r[1] - p[1]) * (s[0] - r[0])) / d
-            u = ((r[0] - p[0]) * (q[1] - p[1]) - (r[1] - p[1]) * (q[0] - p[0])) / d
-            return 0 <= t <= 1 and 0 <= u <= 1
-
         corners = [(e0, n0), (e1, n0), (e1, n1), (e0, n1)]
         vt = self.visible_types
 
@@ -1458,7 +1466,7 @@ class CanvasView(tk.Frame):
             hit = False
             for k in range(len(g) - 1):
                 for m in range(4):
-                    if cross_seg(g[k], g[k + 1], corners[m], corners[(m + 1) % 4]):
+                    if _cross_seg(g[k], g[k + 1], corners[m], corners[(m + 1) % 4]):
                         hit = True
                         break
                 if hit:
@@ -1475,8 +1483,8 @@ class CanvasView(tk.Frame):
             if not hit:
                 for k in range(len(ring)):
                     for m in range(4):
-                        if cross_seg(ring[k], ring[(k + 1) % len(ring)],
-                                     corners[m], corners[(m + 1) % 4]):
+                        if _cross_seg(ring[k], ring[(k + 1) % len(ring)],
+                                      corners[m], corners[(m + 1) % 4]):
                             hit = True
                             break
                     if hit:
@@ -1544,6 +1552,16 @@ def _mix(col, other, k):
         return "#%02x%02x%02x" % tuple(out)
     except (ValueError, IndexError):
         return col
+
+
+def _cross_seg(p, q, r, s):
+    """线段 pq 与 rs 是否相交（含端点）。框选两类公用。"""
+    d = (q[0] - p[0]) * (s[1] - r[1]) - (q[1] - p[1]) * (s[0] - r[0])
+    if abs(d) < 1e-12:
+        return False
+    t = ((r[0] - p[0]) * (s[1] - r[1]) - (r[1] - p[1]) * (s[0] - r[0])) / d
+    u = ((r[0] - p[0]) * (q[1] - p[1]) - (r[1] - p[1]) * (q[0] - p[0])) / d
+    return 0 <= t <= 1 and 0 <= u <= 1
 
 
 def _seg_dist(p, a, b):

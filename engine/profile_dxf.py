@@ -484,18 +484,6 @@ def export_profile_dxf(data, path, options=None):
     return stat
 
 
-def export_separate(data, out_rain, out_sew, options=None):
-    """雨水 / 污水分别导出两份 DXF（图层各自独立，便于分专业出图）。"""
-    res = {}
-    for kind, path in (("雨水", out_rain), ("污水", out_sew)):
-        sub = {"path": data.get("path"), "sheets": [], "options": data.get("options")}
-        for sh in data.get("sheets", []):
-            d = sh["kinds"].get(kind)
-            if d and d.get("wells"):
-                sub["sheets"].append({"x_range": sh["x_range"], "kinds": {kind: d}})
-        if sub["sheets"]:
-            res[kind] = export_profile_dxf(sub, path, options)
-    return res
 
 
 def _fmt_sta(v):

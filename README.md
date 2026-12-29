@@ -40,6 +40,7 @@ engine/          算法层（质检规则、数据源、几何、OCR、纵断面
   planview.py    v3.17 平纵断面的平面带：沿里程展开投影 + 裁剪 + 井位标注 + 设计叠底（零取舍）+ 其他管线
   dbfind.py      v3.18 数据库目录自动发现（含子目录、zip、mdb）+ 免质检上下文
   dbedit.py      v3.18 要素编辑引擎：选中/框选 → 增删改复制撤销 → SHP 结构零变化回写 + 导出选中
+  ctxbuild.py    v3.19 入库图层公共装载：质检通道与免质检开库共用同一套 prepare/load/enrich/flow
 gui_app.py       界面层（tkinter，唯一入口）
 _test_*.py       回归测试（_test_v35.py 为数据源与倒流专项）
 _snap.py         截图辅助
@@ -50,6 +51,25 @@ _build.py        PyInstaller 打包脚本
 
 ## 版本
 
+- **v3.19.0 内部重构（界面与导出结果均不变）**：
+  - **删死代码**：移除已被 `geom.clash_detect` 取代的 `engine/clash.py`，以及 8 个全仓无调用的函数
+    （`coord.save_params`、`docxio.cleanup_cache`、`geom.group_tracks`、`ocr.text_any`、
+    `profile_dxf.export_separate`、`rtki.fingerprint`、`scan.has_text`、`rules._fmt`）；
+    同步更新 `engine/__init__.py` 的导入与 `__all__`。
+  - **公共开库逻辑**：新增 `engine/ctxbuild.py` 的 `load_layers()`，`cli.build_ctx`（质检）与
+    `dbfind.build_ctx`（免质检开库）共用 `prepare → load → enrich → 成果表兜底 → flow_analysis` 一套口径，
+    以后改容差/索引只改一处。
+  - **投影缓存**：`view3d._proj(pts, tag)` 按「视图签名 + 源列表对象」缓存点/线/面投影，
+    一次重绘算过的投影供随后的 `_pick / _hover / 框选` 复用；`_prep` 递增 `_prep_seq`，几何或视图一变立即失效。
+    同时把两处重复的线段相交代码合并成模块级 `_cross_seg()`。
+  - **拆分 `export_measured`**（328 行 → 7 个步骤函数 + `_Sheet` / `_Chain` 两个轻量类）：
+    `_layout_rows / _well_boxes / _plan_names / _draw_axes / _draw_pipes / _draw_wells / _draw_dn_labels / _draw_title`。
+    6 份真实数据 DXF（含/不含平面带、不同比例与字高）重构前后 **MD5 完全一致**。
+  - **日志改传参**：`cli.build_ctx(..., logf=)` / `cli.run(..., logf=)` 显式注入日志回调，
+    GUI 不再全局替换 `engine.cli.log`（多线程同时跑时不会互相覆盖回调）；CLI 默认仍是 stdout。
+  - `shpio` 增加 `COORD_X_IS_NORTH` 常量声明「点表 X=北、Y=东」；`__init__` 注明导入清单与 `_build.py` 同步。
+  - 回归：`_test_db 58`、`_test_plan 59`、`_test_profile 36`、`_test_v35 35`、`_test_gnss 25`、
+    `_test_map 30`、`_test_v311`、`_t_gui_db 29` 全过；exe 自检 PASS。
 - **v3.18.1 只开库时井号也正确显示**（v3.18.0 的标注修复）：
   - 原因：GXGC 的 `*P.shp` **没有点号字段，只有 GID**。跑检查时会解析报告成果表，按坐标把
     `YS1 / WS2` 这类井号回填到点要素；只开库时 `rep={}`，没有这一步，`geom.name_of()` 就退回

@@ -278,14 +278,3 @@ def available():
             "cache": _cache_dir()}
 
 
-def cleanup_cache():
-    d = _cache_dir()
-    n = 0
-    if os.path.isdir(d):
-        for f in os.listdir(d):
-            try:
-                os.remove(os.path.join(d, f))
-                n += 1
-            except OSError:
-                pass
-    return n

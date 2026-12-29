@@ -1128,15 +1128,13 @@ class App:
         threading.Thread(target=self._work, args=(d, opt), daemon=True).start()
 
     def _work(self, d, opt):
-        old_log = cli.log
-        cli.log = lambda m: self.q.put(("log", str(m)))
+        # v3.19：日志走参数注入，不再全局替换 cli.log（否则和 GNSS 等后台线程互相覆盖）
+        logf = lambda m: self.q.put(("log", str(m)))  # noqa: E731
         try:
-            files = cli.run(d, None, opt)
+            files = cli.run(d, None, opt, logf=logf)
             self.q.put(("done", (files, cli.LAST_RESULTS)))
         except Exception:  # noqa: BLE001
             self.q.put(("error", traceback.format_exc()))
-        finally:
-            cli.log = old_log
 
     def pump(self):
         try:
@@ -2667,7 +2665,6 @@ def selftest(path, logfile):
     def w(m):
         out.append(str(m))
 
-    cli.log = w
     ok = True
     try:
         st = ocrmod.status()
@@ -2679,7 +2676,7 @@ def selftest(path, logfile):
         outdir = os.path.join(tempfile.gettempdir(), "_质检自检输出")
         # 与正式检查使用同一套 OCR 参数：页数压到 2 页会漏识别证书有效期与
         # 第二级检查记录，自检结论会凭空多出「缺一级检查记录」等误判。
-        files = cli.run(path, outdir, dict(cli.DEFAULT_OCR))
+        files = cli.run(path, outdir, dict(cli.DEFAULT_OCR), logf=w)
         w(f"[4] 生成文件 {len(files)} 个：")
         for f in files:
             w("     " + f + ("  ✓" if os.path.exists(f) else "  ✗"))

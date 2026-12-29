@@ -27,17 +27,6 @@ def pdf_text(path, max_pages=3):
         return ""
 
 
-def has_text(path):
-    try:
-        doc = pymupdf.open(path)
-        n = min(3, len(doc))
-        total = sum(len(doc[i].get_text().strip()) for i in range(n))
-        doc.close()
-        return total > 30
-    except Exception:
-        return False
-
-
 def md5(path, limit=None):
     h = hashlib.md5()
     with open(path, "rb") as f:
